@@ -1,0 +1,74 @@
+# sh2a-eps-emu — SH-2A (SH72A0) EPS controller emulator
+
+A research emulator for Renesas **SH72A0 / SH-2A** automotive electric-power-steering controllers. It boots **a firmware
+image that you supply** on a strict C SH-2A core with modelled peripherals (INTC, MTU timers, A/D, CAN, SBI, SCI, WDT,
+flash/EEPROM, ports, DMA), replays CAN logs you supply, and lets you check a modified build before it is ever flashed.
+
+> The repository contains **no firmware, no calibration tables, no EEPROM/RAM dumps, no manufacturer keys or ciphers and
+> no vehicle logs.** Everything of that kind is a run-time input. Use it only on hardware and firmware you own.
+
+## Supported targets
+| flash | family | cars (variant-key prefix) |
+|---|---|---|
+| 0x60000 | `civic` | Clarity (`TRW`), Civic (`C020`, `C120`, `A030`, `TEG`, `TGG`, `H020`, `H510`) |
+| 0x80000 | `crv` | CR-V (`A040`, `A220`), Insight (`TXM`) — 100 MHz f(SYS): `SH2A_XIN_HZ=12500000` |
+| 0x80000 | `thr` | THR family (`THR`, `TJB`, `T5R`, `T7T`, `T7W`) |
+
+`sh2a_emu/family.py` holds the loader layouts, the per-car default variant key and the EEPROM key-block offsets.
+A collection image whose loader areas are erased gets them from a donor image of the same family (you provide it).
+
+## Layout
+| path | what |
+|---|---|
+| `sh2a_emu/sh2a_core.c`, `sh2a.py` | strict SH-2A interpreter in C + ctypes wrapper (built on first import with `cc`) |
+| `sh2a_emu/periph.py`, `periph_core.c` | peripheral models (Python + C fast path); stand-ins are listed in `periph.PLACEHOLDERS` |
+| `sh2a_emu/sh72a0_regdb.json` | register address/name/reset-value database (hardware-manual facts) |
+| `sh2a_emu/boot.py`, `replay.py`, `timing.py`, `sensors.py` | boot runner; log replay with torque/resolver sensor drivers and frame timing |
+| `sh2a_emu/plant.py`, `plant2.py`, `tjb_plant.py`, `tjb_power.py`, `family_current.py` | steering plant, THR-family plant and power-stage models, motor-current models |
+| `sh2a_emu/family.py` | per-car image assembly, keyed EEPROM, THR bench |
+| `sh2a_emu/rlog_extract.py` | turn openpilot rlogs into the replay-log pickle (needs an openpilot checkout, `OPENPILOT_DIR`) |
+| `tools/boot_probe.py`, `stress_run.py` | boot-only probe per car; chip-level stress run |
+| `tests/test_smoke.py` | smoke test, **no firmware needed** |
+
+## Quick start
+```bash
+python3 -m pip install -r requirements.txt
+python3 tests/test_smoke.py                   # no firmware required
+```
+With your own files:
+```bash
+export SH2A_IMAGE=/path/to/image.bin            # <= 0x80000 bytes, padded with 0xFF
+export SH2A_EEPROM=/path/to/eeprom_32k.bin      # data MAT dump H'80100000-H'80107FFF (variant key at 0x5800/0x6800)
+export SH2A_SRAM_DUMP=/path/to/sram_64k.bin     # optional: SPI partner frame (offset 0x8880)
+export SH2A_ADC_LIVE=/path/to/adc_live.json     # optional: {"AD1:16": 31808, ...} ADC constants (default mid-scale)
+python3 sh2a_emu/boot.py --ms 300 --eeprom $SH2A_EEPROM          # boot, report stop reason / interrupts
+python3 sh2a_emu/replay.py data/seg.pkl --start 0 --dur 10 --ke 118.5   # needs a replay log (see below)
+
+# family bench (see family.py for the SH2A_IMG_<CAR> / SH2A_LOADER_* / SH2A_DONOR_EEPROM variables)
+export SH2A_IMG_C020=... SH2A_LOADER_CIVIC=... SH2A_DONOR_EEPROM=...
+python3 tools/boot_probe.py C020 --ms 1500
+```
+`replay --amap` needs `SH2A_ANGLE_TABLE` (JSON `{"x": [...], "y": [...]}`) taken from your image's own steering-angle
+table. Environment reference: `sh2a_emu/paths.py`, `examples/env.sh.example`.
+
+### Replay logs
+Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).
+**Only unpickle files you created** (pickle executes code).
+
+## What is modelled, and what is a stand-in
+Modelled from the hardware manual / traced firmware behaviour: core ISA and manual cycle counts, interrupt controller and
+priority, MTU/CMT timers, A/D scan + DMA, CAN mailboxes, SBI/SCI, watchdog, data-MAT EEPROM and flash command unit,
+ports, reset/power-up sequence.
+Stand-ins (see `periph.PLACEHOLDERS`, `replay.py` `--standin-*`/`--supply-model`): external SPI "partner" ASIC, analog
+front end (constants), supply sequence, motor/inverter (first-order current model), resolver and torque sensor
+(driven from logged CAN fields), EEPROM contents (your dump).
+
+## Limits
+- Cycle counts are manual best case (no flash wait states / pipeline stalls): timing margins are optimistic.
+- Several firmware-trace addresses (state words, fault cells, scheduler PCs) in `replay.py`/`stress_run.py` describe the
+  Clarity-family application builds this was developed on; other families need their own.
+- Boot of every family is exercised only with images you provide; this repository cannot demonstrate it without them.
+- The payload encoding and security-access algorithms of the manufacturer are not included.
+
+## License
+MIT, see `LICENSE`.

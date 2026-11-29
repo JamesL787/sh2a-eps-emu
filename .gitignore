@@ -1,0 +1,18 @@
+# Never commit firmware, dumps, logs or outputs
+*.bin
+*.rwd
+*.chip
+*.hex
+*.srec
+*.pkl
+*.enc
+*.log
+data/
+out/
+*.dylib
+*.so
+__pycache__/
+.venv/
+.DS_Store
+*.dylib
+*.so

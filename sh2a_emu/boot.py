@@ -1,0 +1,183 @@
+"""M2 boot runner: boot the Clarity EPS image from the reset vector on the strict C core with the SH72A0 peripheral
+models in periph.py, servicing timers/interrupts in virtual time.
+
+Usage: python3 boot.py [--img PATH] [--steps N] [--ms T] [--trace]
+The run stops on: a strict stop (unmodeled register/behaviour), a stall (unchanged poll), a core fault, the step or
+virtual-time budget, or SLEEP into a non-CPU-sleep power mode.
+"""
+import os, sys, struct, time, argparse, collections
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sh2a, periph
+
+H = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(H, "..", "..", ".."))
+import paths
+IMG_OVERLAY = None      # default image: env SH2A_IMAGE (resolved in main)
+
+
+def load_names():
+    names = {}
+    p = os.environ.get("SH2A_NAMES")
+    if not p or not os.path.exists(p): return names
+    for line in open(p, errors="replace"):
+        q = line.split()
+        if len(q) >= 2 and q[-1].startswith("0x"): names[int(q[-1], 16)] = " ".join(q[:-1])
+    return names
+
+
+class Boot:
+    def __init__(self, img_path=None, stops=(), watch=(), spi_master=False):
+        img_path = img_path or paths.env_path("SH2A_IMAGE", "your flash image (<= 0x80000 bytes)")
+        img = open(img_path, "rb").read()
+        self.img = img + b"\xff" * (0x80000 - len(img)) if len(img) < 0x80000 else img[:0x80000]
+        c = self.cpu = sh2a.CPU(flat=False, exceptions=True)
+        c.add_region(0, self.img, readonly=True)                       # 512 KB flash (size from the dumps)
+        self.ram = c.add_region(0xFFF80000, b"", size=0x10000)          # 64 KB RAM (size from the dumps)
+        self.m = periph.Machine(c, load_names(), spi_master=spi_master)
+        c.s.pc = struct.unpack_from(">I", self.img, 0)[0]               # §6.2 reset: PC = @H'0, SP = @H'4
+        c.s.r[15] = struct.unpack_from(">I", self.img, 4)[0]
+        c.s.sr = 0xF0; c.s.vbr = 0                                      # Table 2.2: SR.I = 1111, VBR = 0
+        self.stops = sorted(set(stops))                                 # PCs to count (hit counter + timestamps)
+        self.hits = collections.defaultdict(list)
+        self.events = []
+        self.reason = None
+
+    def ram32(self, a): return self.cpu.read(a, 4)
+
+    def run(self, max_steps=50_000_000, max_sys=None, on_stop=None, quiet=False):
+        if getattr(self.m, "c_periph", False): return self._run_c(max_steps, max_sys, on_stop)
+        c, m = self.cpu, self.m
+        stops = self.stops
+        c.stops(stops)
+        end_steps = c.s.steps + max_steps
+        m.max_sys = max_sys
+        while True:
+            try:
+                m.sync()
+                m.reschedule()
+            except periph.StrictStop as e:
+                self.reason = f"STRICT: {e} (pc={c.s.pc:#x})"; break
+            st = c.run(max(1, end_steps - c.s.steps))
+            name = c.status_name
+            if name == "cycle_limit":
+                if max_sys is not None and m.now() >= max_sys:
+                    self.reason = "virtual-time budget reached"; break
+                continue
+            if name == "irq_accepted":
+                info = c.irq_info(); m.on_irq_accepted(info[1]); continue
+            if name == "stop_pc":
+                pc = c.s.pc
+                self.hits[pc].append(m.now())
+                if on_stop and on_stop(self, pc) is False:
+                    self.reason = f"stop at {pc:#x}"; break
+                # step over the stop PC
+                c.stops([]); c.cycle_limit(0)
+                st2 = c.step()
+                c.stops(stops)
+                if c.status_name not in ("ok",):
+                    if c.status_name == "sleep": continue
+                    self.reason = f"core stop while stepping over {pc:#x}: {c.status_name} {c.msg}"; break
+                continue
+            if name == "sleep":
+                slcr0 = m._reg_read(0xFF46E840) if 0xFF46E840 in m.regdb else 0
+                if slcr0 & 0x8000:
+                    self.reason = (f"SLEEP at {c.s.pc - 2:#x} with SLCR0.SSBY=1 -> standby/power-down mode (§5.5.1.2-4) "
+                                   "not modeled"); break
+                continue
+            if name == "sleep_idle":
+                self.reason = f"CPU sleep with no pending event source (pc={c.s.pc:#x})"; break
+            if name == "maxsteps":
+                self.reason = "step budget reached"; break
+            if name == "hoststop":
+                self.reason = m.stop_reason or "host stop"; break
+            self.reason = f"core: {name} {c.msg} {m.stop_reason or ''}"; break
+        return self.reason
+
+    def _run_c(self, max_steps, max_sys, on_stop):
+        """SPEED: the loop above with sync / reschedule / cycle-limit / interrupt-acceptance handled inside
+        periph_core.c pm_run (same order of operations); returns to Python only for the cases below."""
+        c, m = self.cpu, self.m
+        stops = self.stops
+        c.stops(stops)
+        end_steps = c.s.steps + max_steps
+        m.max_sys = max_sys
+        while True:
+            st = m.pm_run(end_steps)
+            if st == periph.PM_ST_STRICT:
+                e = m._c_err(); self.reason = f"STRICT: {e[1] if e else '?'} (pc={c.s.pc:#x})"; break
+            if st == periph.PM_ST_WDT:
+                try:
+                    m.wdt.advance(m.now())
+                except periph.StrictStop as e:
+                    self.reason = f"STRICT: {e} (pc={c.s.pc:#x})"; break
+                continue
+            name = c.status_name
+            if name == "cycle_limit":
+                if max_sys is not None and m.now() >= max_sys:
+                    self.reason = "virtual-time budget reached"; break
+                continue
+            if name == "irq_accepted":
+                info = c.irq_info(); m.on_irq_accepted(info[1]); continue
+            if name == "stop_pc":
+                pc = c.s.pc
+                self.hits[pc].append(m.now())
+                if on_stop and on_stop(self, pc) is False:
+                    self.reason = f"stop at {pc:#x}"; break
+                c.stops([]); c.cycle_limit(0)
+                st2 = c.step()
+                c.stops(stops)
+                m._post_run()
+                if c.status_name not in ("ok",):
+                    if c.status_name == "sleep": continue
+                    self.reason = f"core stop while stepping over {pc:#x}: {c.status_name} {c.msg}"; break
+                continue
+            if name == "sleep":
+                slcr0 = m._reg_read(0xFF46E840) if 0xFF46E840 in m.regdb else 0
+                if slcr0 & 0x8000:
+                    self.reason = (f"SLEEP at {c.s.pc - 2:#x} with SLCR0.SSBY=1 -> standby/power-down mode (§5.5.1.2-4) "
+                                   "not modeled"); break
+                continue
+            if name == "sleep_idle":
+                self.reason = f"CPU sleep with no pending event source (pc={c.s.pc:#x})"; break
+            if name == "maxsteps":
+                self.reason = "step budget reached"; break
+            if name == "hoststop":
+                self.reason = m.stop_reason or "host stop"; break
+            self.reason = f"core: {name} {c.msg} {m.stop_reason or ''}"; break
+        return self.reason
+
+    def report(self, top=60):
+        c, m = self.cpu, self.m
+        print(f"stop: {self.reason}")
+        print(f"pc={c.s.pc:#x} steps={c.s.steps} cycles={c.s.cycles} sys_ticks={m.now()} "
+              f"t={m.now() / periph.F_SYS * 1e3:.3f} ms sp={c.s.r[15]:#x} vbr={c.s.vbr:#x} sr={c.s.sr:#x} bn={c.bn()}")
+        for st, pc, s in m.notes: print(f"  note step {st} pc {pc:#x}: {s}")
+        print("interrupts accepted:", dict(m.intc.accepted))
+        print("last peripheral accesses:")
+        for st, pc, rw, a, n, v in list(m.log)[-25:]:
+            print(f"  step {st:10d} pc {pc:#07x} {rw}{n} {a:#010x} {m.rname(a):12s} {v:#x}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--img", default=None)
+    ap.add_argument("--steps", type=int, default=50_000_000)
+    ap.add_argument("--ms", type=float, default=None)
+    ap.add_argument("--regs", action="store_true", help="list peripheral registers touched")
+    ap.add_argument("--spi-master", action="store_true", help="enable the placeholder external SPI master on SBI0")
+    ap.add_argument("--eeprom", help="real EEPROM data-MAT dump (32 KiB, H'80100000-H'80107FFF)")
+    ap.add_argument("--eeprom-ff", action="store_true", help="EXPERIMENTAL: erased EEPROM bytes read as H'FF instead of a strict stop")
+    a = ap.parse_args()
+    if a.eeprom_ff: periph.EEPROM_ERASED_READ = 0xFF
+    if a.eeprom:
+        periph.EEPROM_IMAGE = open(os.path.expanduser(a.eeprom), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
+    b = Boot(a.img, spi_master=a.spi_master)
+    t0 = time.time()
+    b.run(a.steps, None if a.ms is None else int(a.ms * 1e-3 * periph.F_SYS))
+    dt = time.time() - t0
+    b.report()
+    print(f"wall {dt:.2f}s  steps/s {b.cpu.s.steps / max(dt, 1e-9):,.0f}  emulated/wall {b.m.now() / periph.F_SYS / max(dt, 1e-9):.4f}")
+    if a.regs:
+        m = b.m
+        for addr, (st, pc, rw, n, v) in sorted(m.first.items(), key=lambda kv: kv[1][0]):
+            print(f"  step {st:10d} pc {pc:#07x} {rw}{n} {addr:#010x} {m.rname(addr):14s} R{m.count[(addr, 'R')]} W{m.count[(addr, 'W')]} first={v:#x}")

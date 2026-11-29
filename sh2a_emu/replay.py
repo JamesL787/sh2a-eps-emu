@@ -1,0 +1,352 @@
+"""M4 replay: feed a real openpilot drive (rlog extract, see rlog_extract.py) into the emulated Clarity EPS.
+
+Virtual time: the EPS boots from reset at virtual t=0; log time t_log maps to t_virt = BOOT + (t_log - t_start).
+Frames (CAN0 reception, periph.CANChannel.inject_rx):
+  * bus-0 frames from the panda log (`can` src 0) minus everything the EPS itself transmits (IDs of the EPS's
+    transmit mailboxes: 0x14A 0x18F 0x1AB 0x551 0x6A0-0x6A3 0x621-0x623 0x722 0x723 0x726 0x728 0x18DAF130);
+    time = event time - BATCH + BATCH*(k+1)/n for the k-th of the n src-0 frames of a `can` event (panda batches
+    are ~10 ms; order inside a batch is the bus order);
+  * openpilot's bus-0 sends (`sendcan` src 0: 0xE4, 0x1FA, 0x200, 0x30C, 0x33D), time = sendcan time + TX_LAT.
+    src 128 (TX echoes) and the camera's own 0xE4 (src 2, blocked by openpilot) are never injected.
+Captured: every EPS transmission (mailbox, data, virtual time).
+
+M4B (default `--timing m4b`, see timing.py): the virtual-time mapping is t_virt = V0 + (t_log - t_start) * K, with K the
+real EPS clock rate vs the log clock (from the 0x1AB period) and V0 chosen so that the emulated 0x1AB bus time lands on
+the real one (envelope-bounded estimate), i.e. the emulated background loop (which both polls 0xE4 and samples the
+telemetry) runs at the real loop's phase. openpilot's sends are injected at sendcan time + C_E4 (min observed
+send-to-echo-read latency). `--timing m4` reproduces the M4 mapping (V0 = BOOT, K = 1, sendcan + TX_LAT).
+Usage: python3 replay.py replay_data/be_33.pkl --start 0 --dur 10 [--boot 1.0] [--out res.pkl]
+"""
+import os, sys, time, pickle, argparse, collections
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import boot, periph, sensors
+
+H = os.path.dirname(os.path.abspath(__file__))
+import paths
+IMG_PTM = None        # default image: env SH2A_IMAGE
+EPS_TX_IDS = {0x14A, 0x18F, 0x1AB, 0x551, 0x6A0, 0x6A1, 0x6A2, 0x6A3, 0x621, 0x622, 0x623, 0x722, 0x723, 0x726, 0x728}
+BATCH = 10e-3          # panda->pandad USB batch period (measured median 10.03 ms)
+TX_LAT = 0.5e-3        # sendcan publish -> bus (bounded by the echo: min observed sendcan->echo-batch latency 0.9 ms)
+F = periph.F_SYS
+QA_REQ_EVERY = 4       # placeholder: partner requests a self-test (low nibble H'F) every 4th frame (firmware limit: <=7)
+
+
+def seg_t0(d):
+    """Segment time origin: the first bus-0 `can` event (the extract's t0 is the first event of any kind, which can be
+    an initData stamp from another clock)."""
+    return d["can0"][0][0]
+
+
+class TimeMap:
+    """t_virt = V0 + (t_log - start) * K  (seconds)."""
+    def __init__(self, start, V0, K=1.0): self.start, self.V0, self.K = start, V0, K
+    def virt(self, tl): return self.V0 + (tl - self.start) * self.K
+    def log(self, tv): return self.start + (tv - self.V0) / self.K
+
+
+def build_frames(d, t_start, t_end, boot_s, tmap=None, tx_lat=None):
+    out = []
+    t0 = seg_t0(d)
+    tmap = tmap or TimeMap(t_start, boot_s)
+    tx_lat = TX_LAT if tx_lat is None else tx_lat
+    for t, k, n, a, b in d["can0"]:
+        if a in EPS_TX_IDS: continue
+        tl = (t - t0) / 1e9 - BATCH + BATCH * (k + 1) / n
+        if not (t_start <= tl < t_end): continue
+        out.append((int(tmap.virt(tl) * F), a, a > 0x7FF, False, b, "can0"))
+    for t, a, b in d["sendcan0"]:
+        tl = (t - t0) / 1e9 + tx_lat
+        if not (t_start <= tl < t_end): continue
+        out.append((int(tmap.virt(tl) * F), a, a > 0x7FF, False, b, "sendcan0"))
+    out.sort(key=lambda f: f[0])
+    return out
+
+
+D_1AB = 0.30e-3   # snapshot request -> 0x1AB end of frame on the bus: 0.40 ms if the bus is idle (0x6A3 8 B, then
+                  # 0x1AB 3 B at 500 kbit/s), ~0.15-0.25 ms if busy (0x1AB wins arbitration over 0x6A0-0x6A3); midpoint
+
+
+def align(b, d, a, tx):
+    """M4B: run the boot without frames to BOOT-0.1 s, read the emulated 0x1AB phase, return the TimeMap aligning it
+    to the real snapshot grid (timing.snapshot_grid). Deterministic: no frames exist before BOOT."""
+    import timing
+    g = timing.snapshot_grid(d, a.start - 10, a.start + a.dur + 10)
+    pre = a.boot - 0.1
+    r = b.run(10**12, int(pre * F))
+    if r != "virtual-time budget reached": raise SystemExit("align: boot stopped: " + str(r))
+    t1ab = [t / F for t, j, mb in tx if j == 34][-20:]
+    if len(t1ab) < 5: raise SystemExit("align: no 0x1AB transmissions before BOOT")
+    per = 0.02
+    ref = t1ab[-1]
+    phv = st_mean([x - per * round((x - ref) / per) for x in t1ab])   # emulated 0x1AB request time (one occurrence)
+    K = per / g["b"]                                                     # virtual s per log s
+    i0 = round((a.start - g["a"]) / g["b"]); T = g["a"] + g["b"] * i0   # a real 0x1AB bus time near t_start
+    target = phv + D_1AB                                                  # an emulated 0x1AB bus time
+    V0 = target - (T - a.start) * K
+    V0 += per * __import__("math").ceil((a.boot - V0) / per)             # same phase, first one at/after BOOT
+    lat, n_e4, n_s = timing.e4_latency(d)
+    info = dict(g, V0=V0, K=K, emu_1ab_phase=phv, e4_lat=lat, e4_matched=n_e4, e4_sent=n_s)
+    return TimeMap(a.start, V0, K), lat, info
+
+
+def st_mean(xs): return sum(xs) / len(xs)
+
+
+# STAND-IN (opt-in, --standin-supply). NOT a model of any input. Why it exists: the assist envelope 0xFFF877FC stays 0
+# because 87904 (FUN_276FE) only ramps while 0xFFF8891A bit 0x0800 is set, and 8891A is the copy of the check word
+# 0xFFF88934 that the power-up supply/FET sequence (main state word 0xFFF8892E, scheduler FUN_395AA/FUN_39688) only
+# writes as 0x0BF9 in its run state 5 (FUN_39A28). The emulated sequence never leaves state 1 (FUN_39810 ->
+# FUN_39F3A substate 1): it waits for partner status bit 0xFFF889B9.5 = SBI0 frame word 0 bit 5 to be 0 (and
+# 0xFFF88634 bit 3 = 0), then commands the switches (88934 bits 3/4), waits for the feedback, and requires the switched
+# supply AD1DR16 (0xFFF885A6 = AD1DR16 * 0x1E00 >> 16, V*256) to fall below 5.5 V (0x580) for 12 ticks, twice. The only
+# partner frame we have is the steady-state one (word 0 = 0xFF, bit 5 set) and the circuit behaviour of AD1DR16 during
+# the test is unknown, so the inputs that would walk this handshake cannot be determined from the data available.
+# What it forces, once, at virtual BOOT - 0.05 s (before any replayed frame), copying the live SRAM dump 2026-06-01:
+STANDIN_SUPPLY = {0xFFF8892E: (2, 0x0005), 0xFFF88930: (2, 0x0005), 0xFFF88932: (2, 0x0005),   # main state = 5 (run)
+                  0xFFF899F4: (1, 0x06), 0xFFF899F5: (1, 0x07)}                                # sub-sequences: done
+# Afterwards the firmware's own state-5 code runs unchanged: it keeps state 5 while 0xFFF8893A != 4, 0xFFF88949 != 1,
+# 0xFFF8894A != 1 and the supply 0xFFF8896A >= 0x600 (6.0 V; the M2 constant AD1DR16 = 0x7C40 gives 14.56 V), and
+# itself writes 88934 = 0x0BF9 every pass. Nothing else is written.
+
+
+# STAND-IN (opt-in, --standin-angle). 0x18F/0x14A are only transmitted while 0xFFF872A6 == 1 (0x1DDC8). It is set
+# once by FUN_201D8 (called from FUN_1F04C) when word 0xFFF889B0 bit 2 is set (emulated: yes, 0x4045 as live) and the
+# resolver/partner cross-check state 0xFFF88510 == 2 (live 2, emulated 0). FUN_3477A only advances 88510 while the
+# angle state 0xFFF872A0 == 4 (live 4, emulated 1) and the MCU count 0xFFF8884C matches the partner-reported values
+# 0xFFF88854/56 (decoded from the SBI0 frame; live 0x0005/0x0002, emulated 0xFFEE/0xFFEE). The partner protocol behind
+# those words is unknown, so: force 0xFFF872A6 = 1 once at BOOT - 0.05 s. Nothing else.
+STANDIN_ANGLE = {0xFFF872A6: (1, 0x01)}
+
+
+def apply_standin_supply(b, a):
+    print("!" * 100 + "\n!!! STAND-IN ACTIVE (--standin-supply): power-up supply/FET check FORCED to the live steady state "
+          "(state 5).\n!!! Motor-output results (801B2, 0x6A3 word 0, 0x18F/0x14A) are STAND-IN-DEPENDENT. Bytes: " +
+          ", ".join(f"{k:#x}={v:#x}" for k, (n, v) in STANDIN_SUPPLY.items()) + "\n" + "!" * 100, flush=True)
+    t = int((a.boot - 0.05) * F)
+    if b.m.now() < t:
+        r = b.run(10**12, t)
+        if r != "virtual-time budget reached": raise SystemExit("standin: boot stopped: " + str(r))
+    before = {k: b.cpu.read(k, n) for k, (n, v) in STANDIN_SUPPLY.items()}
+    for k, (n, v) in STANDIN_SUPPLY.items(): b.cpu.write(k, n, v)
+    return {"t": b.m.now() / F, "before": before, "forced": {k: v for k, (n, v) in STANDIN_SUPPLY.items()}}
+
+
+AMAP_REF = 0xFFF894A2          # angle reference: published = A(raw - ref) (0x1FE26 -> 0x20078); poke-tested 2026-11-18
+AMAP_RAW = 0xFFF88508          # hi word = pre-table raw angle (written by 0x34772)
+AMAP_PUB = 0xFFF87280
+
+
+def set_angle_ref(b, a, sens):
+    """--amap: once, at BOOT - 0.02 s, set ref = raw - A^-1(-10 x angle) so the published angle equals the input angle.
+    The firmware never wrote 0xFFF894A2 in the 1 s / 0.3 s write-watch runs; checked again by the caller's comparison."""
+    def s16(x): v = b.cpu.read(x, 2); return v - 65536 if v >= 32768 else v
+    def th_at(dt=0.0): return sens.angle_log.at(sens.tlog(b.m.now()) - dt)
+    t = int((a.boot - 0.15) * F)
+    if b.m.now() < t: b.run(10**12, t)
+    th = th_at(); raw = s16(AMAP_RAW); old = s16(AMAP_REF); pub0 = s16(AMAP_PUB)
+    ref = int(round(raw - sensors.pub_to_pre_raw(-10.0 * th)))
+    b.cpu.write(AMAP_REF, 2, ref & 0xFFFF)
+    # refine: let the published angle settle 20 ms after each write (it does not follow a reference change at once),
+    # then take the mean of (A^-1(published) - A^-1(-10 x angle 4 ms earlier)) over 10 ms (published trails the input by
+    # ~4 ms, best-fit lag on be_39, and carries the firmware's rate correction, so one instant is biased); stop at < 1 raw
+    errs = []
+    for k in range(5):
+        b.run(10**12, b.m.now() + int(0.020 * F))
+        t0 = b.m.now(); acc = []
+        while b.m.now() < t0 + int(0.010 * F):
+            b.run(10**12, b.m.now() + int(0.001 * F))
+            acc.append(sensors.pub_to_pre_raw(s16(AMAP_PUB)) - sensors.pub_to_pre_raw(-10.0 * th_at(0.004)))
+        e = sum(acc) / len(acc); errs.append(round(e, 2))
+        if abs(e) < 1.0: break
+        ref = int(round(ref + e)); b.cpu.write(AMAP_REF, 2, ref & 0xFFFF)
+    print(f"ANGLE MAP (--amap): KE_AMAP {sensors.KE_AMAP}; angle {th:.2f} deg raw {raw} published {pub0}; "
+          f"ref 0xFFF894A2 {old} -> {ref} (refinement errors {errs} raw, done t={b.m.now() / F:.4f})", flush=True)
+    return {"t": b.m.now() / F, "angle": th, "raw": raw, "ref_old": old, "ref": ref, "refine": errs, "ke_amap": sensors.KE_AMAP}
+
+
+def make_parser():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("seg"); ap.add_argument("--start", type=float, default=0.0); ap.add_argument("--dur", type=float, default=5.0)
+    ap.add_argument("--boot", type=float, default=1.0); ap.add_argument("--img", default=None)
+    ap.add_argument("--out"); ap.add_argument("--no-sensors", action="store_true")
+    ap.add_argument("--chunk", type=float, default=0.25)
+    ap.add_argument("--ke", type=float, default=None, help="resolver electrical deg per steering deg (fitted)")
+    ap.add_argument("--no-torque", action="store_true"); ap.add_argument("--no-resolver", action="store_true")
+    ap.add_argument("--no-spi-cksum-fix", action="store_true")
+    ap.add_argument("--spi-qa", action="store_true", help="PLACEHOLDER partner Q/A: advance frame word 7 per consumed frame")
+    ap.add_argument("--probe", default="", help="comma-separated hex PCs: print time/regs/fault words at each hit")
+    ap.add_argument("--probe-max", type=int, default=20)
+    ap.add_argument("--tx-lat", type=float, default=None, help="sendcan->bus latency in ms (default TX_LAT)")
+    ap.add_argument("--wwatch", default="", help="lo,hi,mask (hex): report writer PCs of [lo,hi) values with mask bits")
+    ap.add_argument("--no-spi-torque", action="store_true", help="M4 behaviour: partner torque bytes frozen at the live frame")
+    ap.add_argument("--no-pe0", action="store_true", help="M4 behaviour: PE0/PE4 read their latch (0)")
+    ap.add_argument("--standin-supply", action="store_true",
+                    help="STAND-IN (off by default): force the power-up supply/FET check to its live steady state; see STANDIN_SUPPLY")
+    ap.add_argument("--amap", action="store_true", help="ANGLE MAP (sensors.py): resolver = KE_AMAP x A^-1(angle) and the reference 0xFFF894A2 set once after boot so 0xFFF87280 = -10 x angle (needs --standin-angle)")
+    ap.add_argument("--standin-angle", action="store_true",
+                    help="STAND-IN (off by default): set the steering-angle-valid byte 0xFFF872A6 = 1; see STANDIN_ANGLE")
+    ap.add_argument("--timing", choices=("m4b", "m4"), default="m4b", help="frame-time model (timing.py); m4 = M4 mapping")
+    ap.add_argument("--supply-model", action="store_true",
+                    help="CURRENT (opt-in): power-up supply profile on AD1DR4/AD1DR16 + SBI0 partner switch-B echo; see SUPPLY_MODEL")
+    ap.add_argument("--no-motor", action="store_true", help="CURRENT: disable the motor phase-current model (pre-CURRENT behaviour)")
+    return ap
+
+
+def setup(a, stops=()):
+    """Build the machine for a replay: image, EEPROM, frames, sensors, SPI placeholders. Returns (b, m, can, tx, sens, d)."""
+    periph.EEPROM_IMAGE = open(paths.env_path("SH2A_EEPROM", "your 32 KiB EEPROM data-MAT dump (variant key block included)"), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
+    d = pickle.load(open(a.seg, "rb"))
+    global TX_LAT
+    if a.tx_lat is not None: TX_LAT = a.tx_lat * 1e-3
+    if getattr(a, "no_motor", False): periph.MOTOR_ON = False
+    b = boot.Boot(a.img, spi_master=True, stops=list(stops))
+    m = b.m; can = m.can[0]
+    if getattr(a, "supply_model", False):
+        # CURRENT SUPPLY_MODEL (opt-in): periph.Supply drives AD1DR4 (battery/IGN: 2 ms ramp to the live value) and
+        # AD1DR16 (bridge supply: follows the firmware's switch command word 0xFFF8891A b2 precharge / b3+b4 main, RC
+        # placeholders) from t = 0, and the SBI0 partner reports switch B: frame word 0 bit 5 (-> 0xFFF889B9 b5 ->
+        # 0xFFF88942 b5, FUN_391D2) = bit 3 of MCU TX frame word 2 (FUN_4D480: TX word 2 b3 = 0xFFF88634 b4 = switch-B
+        # command echo), read from the MCU's TX buffer 0xFFF888BC that DMA5 shifts out. PLACEHOLDER partner behaviour.
+        m.supply.on = True
+        print("CURRENT: --supply-model ON (power-up supply profile + partner switch-B echo; placeholders)", flush=True)
+    tx = []
+    can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))
+    tmap = TimeMap(a.start, a.boot)
+    sens = None
+    sensors.AMAP = bool(getattr(a, "amap", False))
+    if not a.no_sensors:
+        sens = sensors.attach(m, d, seg_t0(d), a.start, a.boot, ke=a.ke, torque=not a.no_torque,
+                              resolver=not a.no_resolver, tmap=tmap)
+    if not a.no_spi_cksum_fix:
+        # PLACEHOLDER (documented): the live SRAM SPI frame fails the firmware's own frame check (0x4D418: low byte of the
+        # 28-word sum must be H'FF; live sum low byte = H'FE, a torn snapshot). Word 27 is assumed to be the check word
+        # and is set so the frame passes; all other words stay the live capture.
+        fr = m.sbi[0].master["data"]; fr[27] = (fr[27] + (0xFF - (sum(fr) & 0xFF))) & 0xFF
+    if not a.no_pe0:
+        # M4B MODEL (input side, running car): PE0 is a digital feedback input read by FUN_34BE2 (PER & 1). Monitor
+        # FUN_D878 counts while the supply sequence is in run state ([0xFFF888F4] == 2), the switched supply
+        # 0xFFF885A6 is inside (7.5 V, 19.2 V) and PE0 == 0; at 12 counts (FUN_D8F0) it latches fault byte
+        # 0xFFF8637E = 0x80 -> 0xFFF889EE = 0xA9 -> supply state 11 and 87908 = 0. The live dump (car running) has the
+        # counter 0xFFF86988 = 0 and no fault, so PE0 reads 1 on the running car. Unset, PE0 read its output latch (0).
+        # PE4 (FUN_34BD4, PER & 0x10): monitor FUN_7DDC counts while PE4 == 0 and PE0 == 1 and after 6 counts
+        # (FUN_7E2A) latches fault byte 0xFFF8638A = 0x29 (-> 0xFFF889EE). With PE0 = 1 established above, the
+        # fault-free live state requires PE4 = 1 as well. (Both read as their output latch, 0, before.)
+        # Only applied in replays (boot identity check m4_perf_check unchanged).
+        m.ports.dynamic[("E", 0)] = periph.const_pin(1)     # SPEED: constant level, served by periph_core.c
+        m.ports.dynamic[("E", 4)] = periph.const_pin(1)
+    hooks = []
+    if sens is not None and sens.use_torque and not a.no_spi_torque:
+        # M4B MODEL FIX (input side): the SBI0 partner reports the column-torque sensor itself. Partner frame word 10 is
+        # copied to 0xFFF88840 and word 11 to 0xFFF88841 (live dump: buffer w10/w11 = 0x82/0x7F, 88840/41 = 0x81/0x7F;
+        # MCU torque ADC samples 88868/6A = 0x8130/0x8140 (main, AD0DR5) and 8886C/6E = 0x7EC0/0x7E80 (sub, AD1DR5), i.e.
+        # the partner bytes are the high bytes of the same two signals). Monitors FUN_4D074/FUN_4D0EA count when the MCU
+        # sample leaves partner<<8 +-0x1810; FUN_4D160 latches fault byte 0xFFF863B0 = 0x80 after 12 counts, which
+        # FUN_740E/FUN_3A7F6 turn into 0xFFF889EE = 0xA9 (the bit 7 that forces the envelope term 87908 to 0). With the
+        # frozen live frame any |driver torque| above ~6160/16*2 counts tripped it (seg 33 at log 18.9 s). Now w10/w11 =
+        # high bytes of the modeled AD0DR5/AD1DR5 at the end of each frame; word 27 (check word) is re-balanced.
+        def torque_echo(ms):
+            now = m.now()
+            ms["data"][10] = (sens.ad0(5, now) >> 8) & 0xFF
+            ms["data"][11] = (sens.ad1(5, now) >> 8) & 0xFF
+        hooks.append(torque_echo)
+    if getattr(a, "supply_model", False):
+        def partner_switch_echo(ms):
+            w2 = b.cpu.read(0xFFF888BC, 2)
+            ms["data"][0] = (ms["data"][0] & ~0x20) | (0x20 if w2 & 0x08 else 0)
+        hooks.append(partner_switch_echo)
+    if a.spi_qa:
+        # FIRMWARE-ACCEPTANCE PLACEHOLDER for the unknown SBI0 partner (a question/answer safety companion): the app
+        # copies frame word 7 to 0xFFF80007; its 4 ms monitor 0x4CCAA requires the high nibble to advance by +1 mod 15
+        # between consecutive checks, and 0x4CCFC requires low nibble H'F (self-test request) within 7 checks.
+        # Here every fully received frame advances the high nibble and keeps the low nibble at H'F; the check word 27 is
+        # re-balanced. The partner's real answer checking (if any) is NOT modeled.
+        def qa(ms):
+            if ms.get("frame_rx", 0) < len(ms["data"]): return
+            d_ = ms["data"]; hi = ((d_[7] >> 4) + 1) % 15
+            ms["qa_n"] = ms.get("qa_n", 0) + 1
+            d_[7] = (hi << 4) | (0x0F if ms["qa_n"] % QA_REQ_EVERY == 0 else 0)
+        hooks.append(qa)
+    if hooks:
+        def on_frame(ms):
+            for h in hooks: h(ms)
+            d_ = ms["data"]; d_[27] = (d_[27] + (0xFF - (sum(d_) & 0xFF))) & 0xFF
+        m.sbi[0].master["on_frame"] = on_frame
+    a.timing_info = None
+    if a.timing == "m4b":
+        if stops: b.cpu.stops([])
+        stops_saved = b.stops; b.stops = []
+        new, lat, info = align(b, d, a, tx)
+        b.stops = stops_saved
+        tmap.V0, tmap.K = new.V0, new.K
+        a.timing_info = info
+        frames = build_frames(d, a.start, a.start + a.dur, a.boot, tmap, tx_lat=lat)
+        print(f"M4B timing: real 0x1AB grid a={info['a']:.6f} (fit {info['a_fit']:.6f}, envelope ({info['a_lo']:.6f},"
+              f"{info['a_hi']:.6f}]) period {info['b'] * 1e3:.6f} ms; V0={tmap.V0:.6f} K={tmap.K:.9f}; "
+              f"E4 latency {lat * 1e3:.3f} ms ({info['e4_matched']}/{info['e4_sent']} echoes)", flush=True)
+    else:
+        frames = build_frames(d, a.start, a.start + a.dur, a.boot)
+    can.inject_rx(frames)
+    a.tmap = tmap; a.frames = frames
+    a.standin = None
+    if a.standin_supply or a.standin_angle:
+        stops_saved = b.stops; b.stops = []
+        if a.standin_supply:
+            a.standin = apply_standin_supply(b, a)
+        if a.standin_angle:
+            print("!!! STAND-IN ACTIVE (--standin-angle): 0xFFF872A6 forced to 1 (0x18F/0x14A TX gate); 0x18F/0x14A "
+                  "content and timing are STAND-IN-DEPENDENT", flush=True)
+            t = int((a.boot - 0.05) * F)
+            if b.m.now() < t: b.run(10**12, t)
+            for k, (n, v) in STANDIN_ANGLE.items(): b.cpu.write(k, n, v)
+            a.standin = dict(a.standin or {}, angle={hex(k): v for k, (n, v) in STANDIN_ANGLE.items()})
+        if getattr(a, "amap", False) and sens is not None:
+            a.amap_info = set_angle_ref(b, a, sens)
+        b.stops = stops_saved
+    return b, m, can, tx, sens, d
+
+
+def main():
+    a = make_parser().parse_args()
+    probes = [int(x, 16) for x in a.probe.split(",") if x]
+    b, m, can, tx, sens, d = setup(a, probes)
+    hits = collections.Counter()
+    if a.wwatch: wlo, whi, wmask = (int(x, 16) for x in a.wwatch.split(",")); b.cpu.wwatch(wlo, whi, 8_000_000)
+    def on_stop(bb, pc):
+        hits[pc] += 1
+        if hits[pc] <= a.probe_max:
+            s = bb.cpu.s
+            fw = [bb.cpu.read(0xFFF86000 + 2 * k, 2) for k in range(16)]
+            print(f"PROBE {pc:#x} t={bb.m.now() / F:.4f} r0={s.r[0]:#x} r4={s.r[4]:#x} r5={s.r[5]:#x} r6={s.r[6]:#x} "
+                  f"pr={s.pr:#x} faults={[hex(x) for x in fw]}", flush=True)
+        return True
+    end = int((a.boot + a.dur) * F)
+    t_wall = time.time()
+    while m.now() < end:
+        nxt = min(end, m.now() + int(a.chunk * F))
+        r = b.run(10**12, nxt, on_stop=on_stop)
+        if r != "virtual-time budget reached":
+            print("STOP:", r); break
+        el = time.time() - t_wall
+        print(f"t_virt={m.now() / F:7.3f}s wall={el:7.1f}s ratio={m.now() / F / el:.4f} tx={len(tx)} "
+              f"rx_stored={sum(can.rx_stored.values())} irq={dict(m.intc.accepted)}", flush=True)
+    if a.wwatch:
+        c = collections.Counter((hex(pc), hex(ad), bool(v & wmask)) for pc, ad, n, v in b.cpu.wwatch_log())
+        for k, v in sorted(c.items()): print("WWATCH", k, v)
+    res = {"standin_supply": a.standin, "timing": a.timing, "V0": a.tmap.V0, "K": a.tmap.K, "timing_info": a.timing_info,
+           "tx_lat": TX_LAT, "seg": a.seg, "start": a.start, "dur": a.dur, "boot": a.boot, "tx": tx, "F": F, "reason": b.reason,
+           "rx_stored": dict(can.rx_stored), "rx_unmatched": dict(can.rx_unmatched), "rx_lost": dict(can.rx_lost),
+           "rx_dropped": dict(can.rx_dropped), "irq": dict(m.intc.accepted), "wall": time.time() - t_wall,
+           "t_end": m.now(), "sensor_info": sens.info() if sens else None, "notes": m.notes[-50:],
+           "ram": bytes(b.cpu.read(0xFFF80000 + i, 1) for i in range(0x10000))}
+    out = a.out or paths.out("replay_out", f"{os.path.basename(a.seg)[:-4]}_s{a.start:g}_d{a.dur:g}.pkl")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    pickle.dump(res, open(out, "wb"))
+    print("rx stored:", sorted((hex(k[0]), v) for k, v in can.rx_stored.items()))
+    print("rx unmatched:", sorted((hex(k[0]), v) for k, v in can.rx_unmatched.items()))
+    print("rx lost (overwritten):", sorted((hex(k[0]), v) for k, v in can.rx_lost.items()))
+    print("tx by mailbox:", collections.Counter(j for t, j, mb in tx))
+    print("wrote", out)
+
+
+if __name__ == "__main__":
+    main()
