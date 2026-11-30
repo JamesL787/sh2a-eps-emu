@@ -12,8 +12,8 @@ flash/EEPROM, ports, DMA), replays CAN logs you supply, and lets you check a mod
 |---|---|---|---|
 | 0x60000 | `civic` | Clarity | `TRW-A020` (`TRW`) |
 | 0x60000 | `civic` | Civic | `TBA-A030` (`A030`), `TBA-C020` (`C020`), `TBA-C120` (`C120`), `TEG-A010` (`TEG`, Japan), `TGG-A120` (`TGG`, hatch) |
-| 0x60000 | `civic` | Civic hatch (Asian market; closest to `TGG-A120`) | `TEA-H020` (`H020`) |
-| 0x60000 | `civic` | not identified | `TEA-H510` (`H510`) |
+| 0x60000 | `civic` | Civic 1.5T sedan, automatic, top trim with driver assistance (Asian market) | `TEA-H020` (`H020`) |
+| 0x60000 | `civic` | Civic 1.5T sedan, automatic, luxury trim without driver assistance (Asian market) | `TEA-H510` (`H510`) |
 | 0x80000 | `crv` | CR-V | `TLA-A040` (`A040`), `TLA-A220` (`A220`) |
 | 0x80000 | `crv` | Insight | `TXM-A040` (`TXM`) |
 | 0x80000 | `thr` | RDX | `TJB-A220` (`TJB`) |

@@ -25,7 +25,7 @@ CARS = {
     "TRW":  ("civic", "TRWF4", "Clarity"),
     "C020": ("civic", "TBCA9", "Civic"), "C120": ("civic", "TBHC5", "Civic"), "A030": ("civic", "TBCA2", "Civic"),
     "TEG":  ("civic", "TEGA2", "Civic (JDM)"), "TGG": ("civic", "TGGA5", "Civic"),
-    "H020": ("civic", "TETH0", "Civic hatch (Asian market)"), "H510": ("civic", "TETH5", "own loader in the image"),
+    "H020": ("civic", "TETH0", "Civic 1.5T sedan, Asian market, with driver assistance"), "H510": ("civic", "TETH5", "Civic 1.5T sedan luxury, Asian market, no driver assistance"),
     "A040": ("crv", "TLAA1", "CR-V"), "A220": ("crv", "TLBA5", "CR-V"), "TXM": ("crv", "TXMA0", "Insight"),
     "THR":  ("thr", "THRA0", "Odyssey"), "TJB": ("thr", "TJBA0", "RDX"),
     "T5R":  ("thr", "T5RA0", "THR family"), "T7T": ("thr", "T7TM0", "THR family"), "T7W": ("thr", "T7WA0", "THR family"),
