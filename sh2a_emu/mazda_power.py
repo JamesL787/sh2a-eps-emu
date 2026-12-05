@@ -7,27 +7,44 @@ switch commands. Read from the firmware:
   PD7, PG12   relay drive (0x30734 / 0x307F6)
   companion TX byte 2 bit 3   relay enable request to the companion IC (0x5CAFA)
   AD1DR16   PIG, x 0x1E00 >> 16 = 1/256 V, 30 V full scale (0x30528)
-  PE0, PE4  must both be high while PIG is 8..17.5 V (0x141D2, 0x1487A, 0x3059A)
+  PE0, PE4  see below
 
 Relay test (0x351B8): with only the port pins on, then with only the companion request on, PIG has to stay
 below 5.5 V for 12 passes each (0x1292A). So the relay closes only with all three on.
 
-PLACEHOLDERS (not measured): the time constants, the pre-charge level (a RAM snapshot logged 11.9 V at a
-13.86 V battery), and PE0 / PE4 as "PIG above 7 V" comparators.
+Pre-charge, from the bench RAM snapshot. 0x3084C switches PA3 on at its second pass and copies PIG to
+0xFFF8A5BA at its 50th, so 48 passes (192 ms) after switch-on: 11.89 V. With pre-charge still on and the relay
+open, PIG had settled at 13.86 V. So pre-charge charges the bridge to the full supply with a time constant of
+0.192 s / ln(13.86 / (13.86 - 11.89)) = 98 ms. The pre-test samples (0xFFF8A5B6/B8, everything off) read 0.03 V.
+
+PE0, PE4: the firmware requires both high while PIG is 8..17.5 V (0x141D2 with the PWM pins on, 0x1487A while
+the under-voltage flag is latched) and faults when PE4 is low with PE0 high (0x148E6). Below 8 V it only waits
+for them (0x30528 clears the under-voltage flag after 2001 passes with both high). Any switching point at or
+below 8 V therefore behaves identically; the model uses the 7 V level the firmware itself checks (0x12A98).
+
+Battery: the replay passes the panda's measured supply voltage from the log (rlog_extract.py `vbat`). Without
+it the live AD1DR16 constant is used.
+
+Not measured: the relay and discharge time constants. Closing the relay moves PIG only from the pre-charged
+level to the supply, and the bridge discharges only with every switch open, which in a replay happens
+before pre-charge (PIG is already 0) or at shut-down.
 """
 import math
 import periph
 
 PORT_A, PORT_D, PORT_G = 0xFF464000, 0xFF464006, 0xFF46400C
-PRECHARGE_LEVEL = 11.9 / 13.86
-TAU_RELAY, TAU_PRECHARGE, TAU_DISCHARGE = periph.SUPPLY_TAU       # s, the generic supply model's placeholders
+PRECHARGE_LEVEL = 1.0                 # of the supply: the snapshot's settled pre-charge PIG
+TAU_PRECHARGE = 0.192 / math.log(13.86 / (13.86 - 11.89))         # s, 98 ms
+TAU_RELAY, TAU_DISCHARGE = periph.SUPPLY_TAU[0], periph.SUPPLY_TAU[2]   # s, not measured (see above)
 COMPARATOR_V = 7.0
 
 
 class PowerStage:
     def __init__(self, machine, battery_v=None):
+        """battery_v: volts, or callable(now) -> volts (the logged supply), or None for the live AD1DR16 constant"""
         self.m = machine
-        self.battery_v = periph.ADC_LIVE[("AD1", 16)] * 30.0 / 65536.0 if battery_v is None else battery_v
+        constant = periph.ADC_LIVE[("AD1", 16)] * 30.0 / 65536.0 if battery_v is None else battery_v
+        self.battery = constant if callable(constant) else (lambda now, v=constant: v)
         self.partner_relay = False          # set by the companion model from the MCU's TX frame
         self.v = 0.0
         self.t = 0
@@ -54,9 +71,9 @@ class PowerStage:
         now = self.m.now() if now is None else now
         if now > self.t:
             if self.relay_closed():
-                target, tau = self.battery_v, TAU_RELAY
+                target, tau = self.battery(now), TAU_RELAY
             elif self._latch(PORT_A) & 0x08:
-                target, tau = self.battery_v * PRECHARGE_LEVEL, TAU_PRECHARGE
+                target, tau = self.battery(now) * PRECHARGE_LEVEL, TAU_PRECHARGE
             else:
                 target, tau = 0.0, TAU_DISCHARGE
             if abs(self.v - target) < 1e-4:
@@ -82,6 +99,9 @@ COUNTS_PER_AMP = 256.0              # the conversion's +-10712 counts are +-41.8
 THETA_OFFSET = -152.4               # deg, FIT (coherence 0.99): the firmware's q current on the model's q axis.
                                     # The Honda images of this platform measure -151.3..-152.
 DIRECTION = 1.0                     # FIT: rotor electrical direction relative to the resolver model
+MOTOR_R = -(-144) / (8 * 237)          # ohm, 0.0760: observer 0x46348 (see MotorDrive)
+MOTOR_L = 141e-6                       # H: observer 0x46348 and the current-PI zero agree (see MotorDrive)
+MOTOR_LAMBDA = 0.0065                  # Wb peak per phase: FIT of 0x240 byte 1 (see MotorDrive)
 
 
 class MotorDrive:
@@ -92,16 +112,25 @@ class MotorDrive:
     image's status word, the rotor angle comes from the replayed steering angle through the same
     resolver relation as sensors.MazdaSensors, and the shunt zero points follow the data-flash offsets.
 
-    PLACEHOLDERS: R, L and flux are the Clarity values in periph.py. The firmware's current loop closes on
-    them and its open-phase monitors stay quiet through a parking-speed turn, but the loop is noisier than
-    a real one (Id about 3.5 A rms at 6 A), so voltage headroom and ripple are not this motor's.
+    Motor constants. R and L come from the image's sensorless back-EMF observer (0x451FC -> 0x46348, ROM 0x55B36..
+    0x55B44), run every second current interrupt (200 us). Per alpha/beta axis, with i and v in 1/256 A and V:
+        z' = z + G*B/65536 z + [G*C/65536 v + (G*A/2**19 - G*B/2**14 * G/1024) i],   e = z - G/256 i
+    with G = 165, A = -144, B = -237, C = 237. That is e = F(v - R i) - L s F(i) with a first-order filter F:
+    pole a = G*C/65536 = 0.597 per step, L/tau = G/256 = 0.645 ohm, R = -A/(8 C) = 0.0760 ohm, and with
+    tau = -T/ln(1 - a) = 220 us, L = 142 uH. The current PI agrees: its zero Ki/(Kp T) with Kp/Ki = 5146/1112
+    (snapshot) and the integrator updated every 400 us is 540 /s = R/L for L = 141 uH.
+    Flux FIT: 0x240 byte 1 is the firmware's supply-current estimate (0x30E04: sum of duty x phase current, 1/8 A),
+    so it carries the back-EMF power. With the logged supply voltage both drives with steering load have zero
+    mean error and least rms at 6.5 mWb (sweep 5.0..8.5). From 8 mWb the bridge saturates on fast steering, which
+    the logged estimate does not show.
     """
-    def __init__(self, machine, cpu, sensors=None):
-        self.m, self.cpu, self.sens = machine, cpu, sensors
+    def __init__(self, machine, cpu, sensors=None, power=None):
+        self.m, self.cpu, self.sens, self.power = machine, cpu, sensors, power
         self.cal = None
+        self.vbus = None
         lib = periph._L
         lib.pm_motor_enaddr(machine._p, STATUS_WORD)
-        lib.pm_motor_params(machine._p, 1, periph.MOTOR_R, periph.MOTOR_L, periph.MOTOR_LAMBDA,
+        lib.pm_motor_params(machine._p, 1, MOTOR_R, MOTOR_L, MOTOR_LAMBDA,
                             ADC_PER_COUNT * COUNTS_PER_AMP,
                             THETA_OFFSET, periph.MOTOR_DT_MAX, BRIDGE_MASK)
         self.update(0)
@@ -119,6 +148,12 @@ class MotorDrive:
                 # corrected[0] = conv[1] - cal[0], corrected[1] = conv[0] - cal[1], corrected[2] = conv[2] - cal[2]
                 for ch, c in ((1, cal[0]), (0, cal[1]), (2, cal[2])):
                     periph._L.pm_adc_live(self.m._p, 0, ch, int(round(0x8000 - c * ADC_PER_COUNT)) & 0xFFF0)
+        if self.power is not None:
+            # The C motor model drives the bridge from the AD1DR16 live word; keep it on the PIG the firmware measures.
+            raw = max(0, min(0xFFF0, int(round(self.power.volts(now) * 65536.0 / 30.0)))) & 0xFFF0
+            if raw != self.vbus:
+                self.vbus = raw
+                periph._L.pm_adc_live(self.m._p, 1, 16, raw)
         s = self.sens
         if s is None or s.angle is None:
             self.m.motor.set_push(now, 0.0, 0.0, 0.0, 0.0)

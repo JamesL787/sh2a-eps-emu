@@ -161,9 +161,10 @@ class MazdaSensors:
     # 32768 * 1813 / 2**20 steering counts, at 16 counts per degree.
     ELECTRICAL_DEG_PER_STEERING_DEG = 360 * 16 * 2**20 / (32768 * 1813)
     RESOLVER_AMPLITUDE = 21500  # estimated from the two AD1 sample pairs at SRAM A5A8..A5AF
-    # A symmetric ±800 ADC perturbation moved the internal torque by 124
-    # counts. The 0x240 packing path converts 25.6 internal counts per CAN count.
-    TORQUE_ADC_PER_COUNT = 800 * 25.6 / 124
+    # tq_from_adc (0x305DC): ((main - sub) >> 5) * 0x4E66 >> 12, and the 0x240 source (0xFFF8A18C) is half of that,
+    # so one ADC count of symmetric delta is 0x4E66 / 2**17 internal counts. The 0x240 packing path converts 25.6
+    # internal counts per CAN count.
+    TORQUE_ADC_PER_COUNT = 25.6 * 2**17 / 0x4E66
 
     def __init__(self, machine, tmap, clock_hz, angle, torque, ke=None):
         self.machine = machine
