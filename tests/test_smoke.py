@@ -1,8 +1,11 @@
 """Smoke test: needs NO firmware. Builds the C core, runs hand-written SH-2A code, loads the register DB and checks
 the per-car layout helpers fail cleanly without user files.   python3 tests/test_smoke.py"""
-import os, sys
+import os, struct, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sh2a_emu"))
-import sh2a, periph, paths, family
+import boot, sh2a, periph, paths, family
 
 
 def test_core_runs_handwritten_code():
@@ -21,6 +24,93 @@ def test_ram_roundtrip():
     c.add_region(0xFFF80000, b"", size=0x1000)
     c.write(0xFFF80010, 4, 0xDEADBEEF)
     assert c.read(0xFFF80010, 4) == 0xDEADBEEF and c.read(0xFFF80010, 1) == 0xDE      # big-endian
+
+
+def test_mazda_cx5_boot_with_sram():
+    # Synthetic reset vectors and a program that loads the first word of SRAM into R0.
+    rom = bytearray(b"\xff" * 0x60000)
+    struct.pack_into(">II", rom, 0, 8, 0xFFF8C000)
+    rom[8:20] = bytes.fromhex("D101 6012 0009 0009 FFF80000")
+    sram = bytes.fromhex("12345678") + bytes(0xC000 - 4)
+    with TemporaryDirectory() as directory:
+        flash_path = Path(directory) / "flash.bin"
+        sram_path = Path(directory) / "sram.bin"
+        flash_path.write_bytes(rom)
+        for dump in (sram, sram + b"\x5a" * 0x4000):
+            sram_path.write_bytes(dump)
+            b = boot.Boot(flash_path, target="mazda-cx5", sram_path=sram_path)
+            assert len(b.img) == 0x60000
+            assert b.cpu.s.pc == 8 and b.cpu.s.r[15] == 0xFFF8C000
+            assert b.cpu.read(0xFFF8C000, 1) == 0
+            assert b.run(max_steps=2) == "step budget reached"
+            assert b.cpu.s.r[0] == 0x12345678
+
+        cold = boot.Boot(flash_path, target="mazda-cx5")
+        assert cold.cpu.read(0xFFF80000, 4) == 0
+        generic = boot.Boot(flash_path, sram_path=sram_path)
+        assert len(generic.img) == 0x80000 and generic.cpu.read(0x60000, 1) == 0xFF
+        assert generic.cpu.read(0xFFF8C000, 1) == 0x5A
+
+
+def test_mazda_cx5_rejects_invalid_inputs():
+    with TemporaryDirectory() as directory:
+        flash_path = Path(directory) / "flash.bin"
+        sram_path = Path(directory) / "sram.bin"
+        sram_path.write_bytes(bytes(0xBFFF))
+        for image, expected in (
+            (bytes(16), "flash dump must be 384 KiB"),
+            (bytes(0x60000), "invalid Mazda CX-5 reset vectors"),
+            (struct.pack(">II", 8, 0xFFF8C000) + bytes(0x60000 - 8), "SRAM dump must be 48 or 64 KiB"),
+        ):
+            flash_path.write_bytes(image)
+            try:
+                boot.Boot(flash_path, target="mazda-cx5", sram_path=sram_path)
+            except ValueError as error:
+                assert expected in str(error)
+            else:
+                raise AssertionError("invalid dump was accepted")
+
+
+def test_can_control_and_status_byte_access():
+    for c_periph in (False, True):
+        with patch.object(periph, "C_PERIPH", c_periph):
+            cpu = sh2a.CPU()
+            machine = periph.Machine(cpu)
+        ctlr, status = 0xFF600540, 0xFF600542
+        assert cpu.read(ctlr, 1) == 0x05 and cpu.read(ctlr + 1, 1) == 0
+        assert cpu.write(ctlr, 2, 0x010D) == 0
+        assert cpu.write(ctlr, 1, 0x05) == 0
+        assert cpu.read(ctlr, 2) == 0x050D and cpu.read(status, 1) == 0x05
+        assert cpu.write(ctlr + 1, 1, 0x03) == 0
+        assert cpu.read(ctlr, 2) == 0x0503
+        assert cpu.read(status + 1, 1) == 0
+        assert machine.stop_reason is None
+
+
+def test_mtu2_synchronous_clear_and_adc_trigger():
+    for c_periph in (False, True):
+        # This test advances the clock directly, outside the run loop that clears cached reads.
+        with patch.object(periph, "C_PERIPH", c_periph), patch.object(periph, "FAST_READS", False):
+            cpu = sh2a.CPU()
+            machine = periph.Machine(cpu)
+        for addr, size, value in (
+            (0xFFFF8300, 1, 0xC0), (0xFFFF830E, 2, 31),  # MT0 clears on GRD
+            (0xFFFF8400, 1, 0x60), (0xFFFF8408, 2, 3),   # MT2 clears with MT0, compare A at 3
+            (0xFFFF8404, 1, 0x80),                       # MT2 compare triggers ADC
+            (0xFFFE7890, 1, 3), (0xFFFE7800, 1, 2),      # AD0 selects TRGA2N
+            (0xFFFF8281, 1, 0x05), (0xFFFF8282, 1, 0xA0), # synchronize and start MT0/MT2
+        ):
+            assert cpu.write(addr, size, value) == 0
+        cpu.s.cycles = 3
+        machine.sync()
+        assert cpu.read(0xFFFF8406, 2) == 3
+        assert not cpu.read(0xFFFE7802, 1) & 0x80
+        cpu.s.cycles = 4
+        machine.sync()
+        assert cpu.read(0xFFFE7802, 1) & 0x80
+        cpu.s.cycles = 33
+        machine.sync()
+        assert cpu.read(0xFFFF8406, 2) == 1
 
 
 def test_register_db_loads():

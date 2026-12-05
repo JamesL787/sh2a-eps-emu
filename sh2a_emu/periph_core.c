@@ -476,7 +476,7 @@ static u32 mtu_read(pm_t *p, u32 a, int n) {
         case 1: return c->md;
         case 2: return c->ien;
         case 3: c->sr_read = c->sr; return c->sr;
-        case 4: if ((ch == 3 || ch == 4 || ch == 6) && mtu_synced(p, ch)) return mtu_cnt_synced(p, ch, now_(p)); return c->cnt;
+        case 4: return mtu_synced(p, ch) ? mtu_cnt_synced(p, ch, now_(p)) : c->cnt;
         default: if (ch == 3 || ch == 4) mtu_buf_sync(p, now_(p)); return c->gr[f - 5];
         }
     }

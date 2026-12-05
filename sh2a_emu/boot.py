@@ -1,11 +1,12 @@
-"""M2 boot runner: boot the Clarity EPS image from the reset vector on the strict C core with the SH72A0 peripheral
+"""Boot an EPS image from the reset vector on the strict C core with the SH72A0 peripheral
 models in periph.py, servicing timers/interrupts in virtual time.
 
-Usage: python3 boot.py [--img PATH] [--steps N] [--ms T] [--trace]
+Usage: python3 boot.py [--target mazda-cx5] [--img PATH] [--sram-init PATH] [--steps N] [--ms T]
 The run stops on: a strict stop (unmodeled register/behaviour), a stall (unchanged poll), a core fault, the step or
 virtual-time budget, or SLEEP into a non-CPU-sleep power mode.
 """
 import os, sys, struct, time, argparse, collections
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sh2a, periph
 
@@ -13,6 +14,10 @@ H = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(H, "..", "..", ".."))
 import paths
 IMG_OVERLAY = None      # default image: env SH2A_IMAGE (resolved in main)
+TARGETS = ("generic", "mazda-cx5")
+FLASH_SIZE = 0x80000
+RAM_BASE, RAM_SIZE = 0xFFF80000, 0x10000
+MAZDA_FLASH_SIZE, MAZDA_SRAM_DATA_SIZE = 0x60000, 0xC000
 
 
 def load_names():
@@ -26,16 +31,39 @@ def load_names():
 
 
 class Boot:
-    def __init__(self, img_path=None, stops=(), watch=(), spi_master=False):
+    def __init__(self, img_path=None, stops=(), watch=(), spi_master=False, *, target="generic", sram_path=None):
+        if target not in TARGETS:
+            raise ValueError(f"unknown boot target: {target}")
         img_path = img_path or paths.env_path("SH2A_IMAGE", "your flash image (<= 0x80000 bytes)")
-        img = open(img_path, "rb").read()
-        self.img = img + b"\xff" * (0x80000 - len(img)) if len(img) < 0x80000 else img[:0x80000]
+        img = Path(img_path).expanduser().read_bytes()
+        if target == "mazda-cx5":
+            if len(img) != MAZDA_FLASH_SIZE:
+                raise ValueError(f"Mazda CX-5 flash dump must be 384 KiB, got {len(img)} bytes")
+            pc, sp = struct.unpack_from(">II", img)
+            valid_pc = 8 <= pc < len(img) and pc % 2 == 0
+            valid_sp = RAM_BASE < sp <= RAM_BASE + RAM_SIZE and sp % 4 == 0
+            if not (valid_pc and valid_sp):
+                raise ValueError(f"invalid Mazda CX-5 reset vectors (PC={pc:#x}, SP={sp:#x})")
+            self.img = img
+        else:
+            self.img = img[:FLASH_SIZE].ljust(FLASH_SIZE, b"\xff")
+
+        ram = b""
+        if sram_path is not None:
+            ram = Path(sram_path).expanduser().read_bytes()
+            if target == "mazda-cx5":
+                if len(ram) not in (MAZDA_SRAM_DATA_SIZE, RAM_SIZE):
+                    raise ValueError(f"Mazda CX-5 SRAM dump must be 48 or 64 KiB, got {len(ram)} bytes")
+                # The captured bytes above the reset stack are a repeated word.
+                ram = ram[:MAZDA_SRAM_DATA_SIZE]
+            elif len(ram) != RAM_SIZE:
+                raise ValueError(f"SRAM dump must be 64 KiB, got {len(ram)} bytes")
+
         c = self.cpu = sh2a.CPU(flat=False, exceptions=True)
-        c.add_region(0, self.img, readonly=True)                       # 512 KB flash (size from the dumps)
-        self.ram = c.add_region(0xFFF80000, b"", size=0x10000)          # 64 KB RAM (size from the dumps)
+        c.add_region(0, self.img, readonly=True)
+        self.ram = c.add_region(RAM_BASE, ram, size=RAM_SIZE)
         self.m = periph.Machine(c, load_names(), spi_master=spi_master)
-        c.s.pc = struct.unpack_from(">I", self.img, 0)[0]               # §6.2 reset: PC = @H'0, SP = @H'4
-        c.s.r[15] = struct.unpack_from(">I", self.img, 4)[0]
+        c.s.pc, c.s.r[15] = struct.unpack_from(">II", self.img)         # §6.2 reset: PC = @H'0, SP = @H'4
         c.s.sr = 0xF0; c.s.vbr = 0                                      # Table 2.2: SR.I = 1111, VBR = 0
         self.stops = sorted(set(stops))                                 # PCs to count (hit counter + timestamps)
         self.hits = collections.defaultdict(list)
@@ -161,6 +189,8 @@ class Boot:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--img", default=None)
+    ap.add_argument("--target", choices=TARGETS, default="generic", help="select the flash and SRAM dump layout")
+    ap.add_argument("--sram-init", metavar="PATH", help="seed CPU RAM from a dump before executing the reset vector")
     ap.add_argument("--steps", type=int, default=50_000_000)
     ap.add_argument("--ms", type=float, default=None)
     ap.add_argument("--regs", action="store_true", help="list peripheral registers touched")
@@ -171,7 +201,10 @@ if __name__ == "__main__":
     if a.eeprom_ff: periph.EEPROM_ERASED_READ = 0xFF
     if a.eeprom:
         periph.EEPROM_IMAGE = open(os.path.expanduser(a.eeprom), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
-    b = Boot(a.img, spi_master=a.spi_master)
+    try:
+        b = Boot(a.img, spi_master=a.spi_master, target=a.target, sram_path=a.sram_init)
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
     t0 = time.time()
     b.run(a.steps, None if a.ms is None else int(a.ms * 1e-3 * periph.F_SYS))
     dt = time.time() - t0

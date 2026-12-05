@@ -363,6 +363,7 @@ class MTU(Device):
     """§16 MTU-III. Register map Table 16.4-16.7; start registers MT01234STR (CST4,CST3,CST2..0), MT67STR (CST7,CST6),
     MT5STR (§16.2.13). Status flags are 'write 0 to clear after reading 1' (§16.2.7 note *)."""
     name = "mtu"
+    SYNC_CHANNELS = (2, 3, 4, 6)
     def __init__(self, m):
         super().__init__(m)
         A, B, C, D = 0, 1, 2, 3
@@ -407,9 +408,8 @@ class MTU(Device):
     # ---- synchronous carrier group (§16.2.14 MTSY/SYNC, CCLR=011 synchronous clearing; §16.2.10 MT6SYC;
     #      §16.3.8 complementary PWM; §16.2.29 MT4ADSRCR A/D start requests; §16.2.15 MTCSYSTR)
     # While MT0 runs with CCLR=110 (cleared by MT0GRD compare), every channel that is synchronously cleared by it
-    # (MT3/MT4 with CCLR=011 and SYNC3/4=1 together with SYNC0; MT6 with MT6SYC.CE0D=1) restarts at each MT0 clear:
-    # complementary-PWM MT3CNT from MT34DTD and MT4CNT from 0, counting up (Table 16.73, §16.3.8 (m)); normal-mode MT6
-    # from 0. Their counters are therefore pure functions of the time since the last MT0 clear.
+    # (MT2/MT3/MT4 with CCLR=011 and the corresponding SYNC bit set together with SYNC0; MT6 with MT6SYC.CE0D=1)
+    # restarts at each MT0 clear. Complementary-PWM MT3 starts from MT34DTD. The other counters start from zero.
     def _synced(self, i):
         if self._syc is None:
             self._syc = {j: self._synced_compute(j) for j in (0, 1, 2, 3, 4, 6, 7)}
@@ -417,6 +417,8 @@ class MTU(Device):
     def _synced_compute(self, i):
         c = self.ch[i]
         if not self.ch[0].running or ((self.ch[0].cr >> 5) & 7) != 6: return False
+        if i == 2:
+            return ((c.cr >> 5) & 3) == 3 and (self.sy01234 & 0x05) == 0x05
         if i in (3, 4):
             # CURRENT: the app's AD1 ISR (FUN_44DEA, 0x44E1C/0x44E24) writes MT3CR = MT4CR = 0 (CCLR=000) whenever a
             # compare register is < 0x3D and 0x60 otherwise; with real duties reaching the compare registers (buffer
@@ -470,17 +472,18 @@ class MTU(Device):
                 if off < P: ev.append((off, ("ad", name)))
             if self.ch[3].ien & 1 or self.ch[4].ien & 0x10:
                 raise StrictStop("complementary-PWM TGIA3/TCIV4 interrupts enabled: not modeled")
-        if self._synced(6) and not (self.ch[6].md & 0xF):
-            c6 = self.ch[6]; tl6 = c6.tick_len()
-            off = (c6.gr["A"]) * tl6 + tl6          # flag set on the count after MTCNT=MTGRA (§16.2.7)
-            if c6.ien & 0x80 and off < P: ev.append((off, ("ad", "TRGA6N")))
-            if c6.ien & 0x1F: raise StrictStop("MT6 TGI interrupts in synchronous mode not modeled")
+        for i in (2, 6):
+            c = self.ch[i]
+            if not self._synced(i) or c.md & 0xF: continue
+            off = (c.gr["A"] + 1) * c.tick_len()     # count after MTCNT=MTGRA (§16.2.7)
+            if c.ien & 0x80 and off < P: ev.append((off, ("ad", f"TRGA{i}N")))
+            if c.ien & 0x1F: raise StrictStop(f"MT{i} TGI interrupts in synchronous mode not modeled")
         return sorted(ev)
     def advance(self, now):
         for i, c in self.ch.items():
-            if i in (3, 4, 6) and self._synced(i): continue
+            if self._synced(i): continue
             c.advance(now)
-        if self.ch[0].running and any(self._synced(i) for i in (3, 4, 6)):
+        if self.ch[0].running and any(self._synced(i) for i in self.SYNC_CHANNELS):
             evs = self._carrier_events()
             if evs:
                 t = self.cg_last
@@ -506,8 +509,8 @@ class MTU(Device):
             for adc in self.m.adcs: adc.mtu_trigger(name)
     def next_event(self):
         now = self.m.now()
-        ts = [t for i, c in self.ch.items() if not (i in (3, 4, 6) and self._synced(i)) for t in [c.next_event(now)] if t is not None]
-        if self.ch[0].running and any(self._synced(i) for i in (3, 4, 6)):
+        ts = [t for i, c in self.ch.items() if not self._synced(i) for t in [c.next_event(now)] if t is not None]
+        if self.ch[0].running and any(self._synced(i) for i in self.SYNC_CHANNELS):
             evs = self._carrier_events()
             if evs:
                 n = self._next_carrier(max(now, self.cg_last), evs)
@@ -575,7 +578,7 @@ class MTU(Device):
             if f == "sr":
                 c._sr_read = c.sr; return c.sr
             if f == "cnt":
-                if ch in (3, 4, 6) and self._synced(ch): return self._cnt_synced(ch, self.m.now())
+                if self._synced(ch): return self._cnt_synced(ch, self.m.now())
                 return c.cnt
             if ch in (3, 4): self.buf_sync(self.m.now())
             return c.gr[f[2]]
@@ -589,7 +592,7 @@ class MTU(Device):
         f = self.map.get(a)
         if not f or f[1] != "cnt" or n != 2: return None
         ch, c = f[0], self.ch[f[0]]
-        if ch in (3, 4, 6) and self._synced(ch): return None
+        if self._synced(ch): return None
         if not c.running: return ("const", r, 0)
         if c.md & 0xF: return None
         P, clr = c.period()
@@ -1188,8 +1191,11 @@ class CANChannel(Device):
         return v
     def read(self, a, n):
         o = a - self.base
-        if o == 0x540: return self.ctlr
-        if o == 0x542: return self._str()
+        if 0x540 <= o <= 0x543:
+            value = self.ctlr if o < 0x542 else self._str()
+            if n == 1:
+                return (value >> (0 if o & 1 else 8)) & 0xFF
+            return value
         if o == 0x554 and n == 2: return self.tsr(self.m.now())
         if 0x500 <= o < 0x540:
             return int.from_bytes(self.mctl[o - 0x500:o - 0x500 + n], "big")
@@ -1205,6 +1211,12 @@ class CANChannel(Device):
         raise StrictStop(f"CAN{self.i} read {a:#x} size {n} not modeled")
     def write(self, a, n, v):
         o = a - self.base
+        # Byte accesses bypass the generic register splitter because CAN claims the whole channel range.
+        if n == 1 and o == 0x540:
+            v = ((v & 0xFF) << 8) | (self.ctlr & 0xFF)
+        elif n == 1 and o == 0x541:
+            v = (self.ctlr & 0xFF00) | (v & 0xFF)
+            o = 0x540
         if o == 0x540:
             canm, slpm = (v >> 8) & 3, (v >> 10) & 1
             self.ctlr = v & 0x3FFF & ~0x2020                 # RBOC/TSRC read as 0
@@ -1219,7 +1231,7 @@ class CANChannel(Device):
             if v & 0x20: self.ts_origin = self.m.now()       # TSRC: time stamp counter reset (§20.3.1)
             self.m.note(f"CAN{self.i} CTLR={v:#06x} -> mode {self.mode}{' (sleep)' if self.slp else ''}")
             return
-        if o == 0x542: return
+        if o in (0x542, 0x543): return
         if 0x500 <= o < 0x540:
             # §20.3.8: TRMREQ b7 / RECREQ b6 / ONESHOT b4 are R/W; TRMABT|MSGLOST b2 and SENTDATA|NEWDATA b0 are
             # write-0-to-clear (writing 1 has no effect); TRMACTIVE|INVALDATA b1 is read-only.

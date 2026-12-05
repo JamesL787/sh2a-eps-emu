@@ -8,6 +8,10 @@ flash/EEPROM, ports, DMA), replays CAN logs you supply, and lets you check a mod
 > no vehicle logs.** Everything of that kind is a run-time input. Use it only on hardware and firmware you own.
 
 ## Supported targets
+
+The 2025 Mazda CX-5 has an [experimental boot profile](#2025-mazda-cx-5-boot) in `boot.py`.
+The Honda and Acura targets below use the family bench.
+
 | flash | family | vehicle | part number (`CAR` key in `family.py`) |
 |---|---|---|---|
 | 0x60000 | `civic` | Clarity | `TRW-A020` (`TRW`) |
@@ -59,6 +63,23 @@ python3 tools/boot_probe.py C020 --ms 1500
 ```
 `replay --amap` needs `SH2A_ANGLE_TABLE` (JSON `{"x": [...], "y": [...]}`) taken from your image's own steering-angle
 table. Environment reference: `sh2a_emu/paths.py`, `examples/env.sh.example`.
+
+### 2025 Mazda CX-5 boot
+
+```bash
+python3 sh2a_emu/boot.py --target mazda-cx5 --img /path/to/cx5_flash.bin \
+    --sram-init /path/to/cx5_sram.bin --ms 100
+```
+
+Use a complete 384 KiB flash dump. The profile maps it at address zero and starts from the image's reset vectors.
+For a cold boot, omit `--sram-init`. With a 48 or 64 KiB SRAM dump, the runner seeds the first 48 KiB at `0xFFF80000`
+before executing the reset vector. The supplied 64 KiB capture had a repeated word in its final 16 KiB, so the runner
+leaves that window zero-filled. `SH2A_SRAM_DUMP` is the separate input for the optional SPI stand-in.
+
+With one 2025 CX-5 flash/SRAM pair and the default 80 MHz system clock, the C peripheral backend reached the 100 ms
+budget and serviced interrupts on both cold and SRAM-seeded boots. A longer run stopped at the modeled watchdog
+underflow at 162.645 ms. The Python peripheral backend reached timer startup and stopped at an unmodeled AD1 interrupt
+conversion. Mazda CAN replay and steering assist are unvalidated.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).
