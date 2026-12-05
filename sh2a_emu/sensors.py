@@ -152,3 +152,61 @@ class Sensors:
 
 
 def attach(m, d, t0_ns, start, boot, **kw): return Sensors(m, d, t0_ns, start, boot, **kw)
+
+
+class MazdaSensors:
+    """CX-5 log-driven inputs for the stock ADC and DMA paths."""
+
+    # At 0x2928A..0x29336, 32768 electrical counts per turn become
+    # 32768 * 1813 / 2**20 steering counts, at 16 counts per degree.
+    ELECTRICAL_DEG_PER_STEERING_DEG = 360 * 16 * 2**20 / (32768 * 1813)
+    RESOLVER_AMPLITUDE = 21500  # estimated from the two AD1 sample pairs at SRAM A5A8..A5AF
+    # A symmetric ±800 ADC perturbation moved the internal torque by 124
+    # counts. The 0x240 packing path converts 25.6 internal counts per CAN count.
+    TORQUE_ADC_PER_COUNT = 800 * 25.6 / 124
+
+    def __init__(self, machine, tmap, clock_hz, angle, torque, ke=None):
+        self.machine = machine
+        self.tmap = tmap
+        self.clock_hz = clock_hz
+        self.angle = angle
+        self.torque = torque
+        self.ke = self.ELECTRICAL_DEG_PER_STEERING_DEG if ke is None else ke
+        self.angle_start = angle.at(tmap.start) if angle is not None else None
+        if torque is not None:
+            machine.adcs[0].value_fn = self.ad0
+        if angle is not None:
+            machine.adcs[1].value_fn = self.ad1
+
+    def log_time(self, now):
+        # Hold the starting sensor inputs while the firmware boots.
+        return max(self.tmap.start, self.tmap.log(now / self.clock_hz))
+
+    def ad0(self, channel, now):
+        # The two torque signals reach the comparison monitors at 0x5C160
+        # and 0x5C1E6 via the AD0DR3 and AD0DR5 sample buffers.
+        if channel not in (3, 5):
+            return None
+        delta = 16 * round(self.torque.at(self.log_time(now)) * self.TORQUE_ADC_PER_COUNT / 16)
+        return max(0, min(0xFFF0, 0x8000 + (delta if channel == 5 else -delta)))
+
+    def ad1(self, channel, now):
+        # DMA1 and the AD1 ISR collect opposite excitation samples of these
+        # channels in A5A8..A5AF. The firmware integrates changes in phase.
+        if channel not in (4, 5):
+            return None
+        angle = self.angle.at(self.log_time(now)) - self.angle_start
+        theta = math.radians(180 - self.ke * angle)
+        signal = math.sin(theta) if channel == 4 else math.cos(theta)
+        excitation = 1 if self.machine.mtu.tioc0a() else -1
+        return round(0x8000 + excitation * self.RESOLVER_AMPLITUDE * signal)
+
+    def info(self):
+        return {
+            "angle_source": "0x086" if self.angle is not None else None,
+            "torque_source": "0x240" if self.torque is not None else None,
+            "angle_samples": len(self.angle.ts) if self.angle is not None else 0,
+            "torque_samples": len(self.torque.ts) if self.torque is not None else 0,
+            "angle_start_deg": self.angle_start,
+            "electrical_deg_per_steering_deg": self.ke,
+        }

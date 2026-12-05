@@ -81,17 +81,61 @@ def _logged_bus_zero(d):
         raise ValueError("CAN batch index is missing recorded frames")
 
 
-def build_mazda_frames(d, tmap, duration):
+def _mazda_log_frames(d):
     t0 = seg_t0(d)
-    frames = []
     for t, k, n, addr, data, src in _logged_bus_zero(d):
-        if src == 0 and addr in MAZDA_EPS_TX_IDS: continue
         log_time = (t - t0) / 1e9 - BATCH + BATCH * (k + 1) / n
+        yield log_time, addr, data, src
+
+
+def build_mazda_frames(d, tmap, duration):
+    frames = []
+    for log_time, addr, data, src in _mazda_log_frames(d):
+        if src == 0 and addr in MAZDA_EPS_TX_IDS: continue
         if tmap.start <= log_time < tmap.start + duration:
             tag = "can0" if src == 0 else "echo128"
             frames.append((int(tmap.virt(log_time) * F), addr, addr > 0x7FF, False, data, tag))
     frames.sort(key=lambda frame: frame[0])
     return frames
+
+
+def mazda_sensor_series(d):
+    """The saved EPS measurements drive the ADCs without entering CAN RX."""
+    angle, torque = [], []
+    for log_time, addr, data, src in _mazda_log_frames(d):
+        if src != 0 or len(data) != 8:
+            continue
+        if addr == 0x086:
+            raw = int.from_bytes(data[:2], "big")
+            if raw < 0x7FFE:
+                angle.append((log_time, (raw - 16000) / 10))
+        elif addr == 0x240 and data[0] < 0xFE:
+            torque.append((log_time, data[0] - 127))
+    return tuple(sensors.Series(*zip(*sorted(samples))) if samples else None for samples in (angle, torque))
+
+
+def fix_mazda_sbi0_checksum(frame):
+    # RX at 0x5CC2C checks the low bytes of all 13 words against 0xFF.
+    # TX at 0x5CBD8..0x5CC16 puts the one's complement in the last word.
+    frame[-1] = (frame[-1] & 0xFF00) | ((~sum(frame[:-1])) & 0xFF)
+
+
+def setup_mazda_sbi0(machine, sens, *, echo_torque, fix_checksum):
+    master = machine.sbi[0].master
+    if echo_torque:
+        def echo_torque_and_checksum(ms):
+            frame = ms["data"]
+            now = machine.now()
+            for word, channel in ((10, 3), (11, 5)):
+                frame[word] = (frame[word] & 0xFF00) | (sens.ad0(channel, now) >> 8)
+            if fix_checksum:
+                fix_mazda_sbi0_checksum(frame)
+
+        master["on_frame"] = echo_torque_and_checksum
+        echo_torque_and_checksum(master)
+    elif fix_checksum:
+        fix_mazda_sbi0_checksum(master["data"])
+    machine._push_master()
 
 
 D_1AB = 0.30e-3   # snapshot request -> 0x1AB end of frame on the bus: 0.40 ms if the bus is idle (0x6A3 8 B, then
@@ -204,7 +248,7 @@ def make_parser():
     ap.add_argument("--sram-init", metavar="PATH", help="CX-5 SRAM snapshot providing boot and serial peer data")
     ap.add_argument("--out"); ap.add_argument("--no-sensors", action="store_true")
     ap.add_argument("--chunk", type=float, default=0.25)
-    ap.add_argument("--ke", type=float, default=None, help="resolver electrical deg per steering deg (fitted)")
+    ap.add_argument("--ke", type=float, default=None, help="resolver electrical deg per steering deg (target-specific default)")
     ap.add_argument("--no-torque", action="store_true"); ap.add_argument("--no-resolver", action="store_true")
     ap.add_argument("--no-spi-cksum-fix", action="store_true")
     ap.add_argument("--spi-qa", action="store_true", help="PLACEHOLDER partner Q/A: advance frame word 7 per consumed frame")
@@ -212,7 +256,7 @@ def make_parser():
     ap.add_argument("--probe-max", type=int, default=20)
     ap.add_argument("--tx-lat", type=float, default=None, help="sendcan->bus latency in ms (default TX_LAT)")
     ap.add_argument("--wwatch", default="", help="lo,hi,mask (hex): report writer PCs of [lo,hi) values with mask bits")
-    ap.add_argument("--no-spi-torque", action="store_true", help="M4 behaviour: partner torque bytes frozen at the live frame")
+    ap.add_argument("--no-spi-torque", action="store_true", help="keep the captured SBI0 partner torque bytes")
     ap.add_argument("--no-pe0", action="store_true", help="M4 behaviour: PE0/PE4 read their latch (0)")
     ap.add_argument("--standin-supply", action="store_true",
                     help="STAND-IN (off by default): force the power-up supply/FET check to its live steady state; see STANDIN_SUPPLY")
@@ -241,13 +285,22 @@ def setup_mazda(a, stops):
         b = boot.Boot(a.img, stops=stops, target=a.target, sram_path=a.sram_init, sci1_snapshot=True)
     finally:
         periph.MOTOR_ON = motor_on
+    sens = None
+    if not a.no_sensors:
+        angle, torque = mazda_sensor_series(d)
+        angle = None if a.no_resolver else angle
+        torque = None if a.no_torque else torque
+        if angle is not None or torque is not None:
+            sens = sensors.MazdaSensors(b.m, a.tmap, F, angle, torque, ke=a.ke)
+    setup_mazda_sbi0(b.m, sens, echo_torque=sens is not None and sens.torque is not None and not a.no_spi_torque,
+                     fix_checksum=not a.no_spi_cksum_fix)
     can = b.m.can[0]
     tx = []
     can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))
     can.inject_rx(a.frames)
     a.standin = a.timing_info = None
     a.timing = "logged"
-    return b, b.m, can, tx, None, d
+    return b, b.m, can, tx, sens, d
 
 
 def setup(a, stops=()):
@@ -372,6 +425,8 @@ def main():
     mazda = a.target == "mazda-cx5"
     if mazda and not a.sram_init: parser.error("--target mazda-cx5 requires --sram-init")
     if mazda and a.timing: parser.error("--timing applies to Clarity replays")
+    if mazda and a.ke is not None and (not math.isfinite(a.ke) or a.ke <= 0):
+        parser.error("Mazda resolver gain must be positive and finite")
     if mazda and (not all(math.isfinite(v) for v in (a.start, a.boot, a.dur, a.chunk)) or
                   a.boot < 0 or min(a.dur, a.chunk) <= 0):
         parser.error("replay times must be finite, boot must be nonnegative, and duration and chunk must be positive")

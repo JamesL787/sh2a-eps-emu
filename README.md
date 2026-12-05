@@ -103,12 +103,18 @@ python3 sh2a_emu/replay.py cx5.pkl --target mazda-cx5 --img /path/to/cx5_flash.b
 ```
 
 Replay uses the C peripheral backend. The SCI1 stand-in repeats the 37 bytes from the snapshot using the emulated SCI
-clock. Incoming frames come from recorded bus 0 and its transmit echoes. Recorded EPS outputs `0x086`, `0x240`, and
-`0x241` are excluded from the inputs so the firmware can produce them itself. Frame times within a log batch are
-estimated from their recorded positions. The output pickle includes the emulated transmissions and CAN receive counts.
+clock. Incoming CAN frames come from recorded bus 0 and its transmit echoes, with the EPS outputs `0x086`,
+`0x240`, and `0x241` excluded from CAN RX. Positions within a log batch estimate individual frame times. The
+output pickle includes the emulated transmissions, CAN receive counts, and the sources of the modeled sensor inputs.
 
-This validates firmware execution and CAN frame flow with the captured serial reply. Mazda sensor and steering-assist
-behavior remain unvalidated.
+The sensor model converts changes in logged `0x086` angle to the two excitation-dependent resolver ADC channels.
+Logged `0x240` driver torque drives complementary ADC channels and supplies the matching SBI0 torque bytes. The
+angle is relative to the start of the replay window. The SBI0 replay recomputes the last byte so the firmware's
+13-word checksum passes. Use `--no-sensors --no-spi-cksum-fix` to reproduce the raw snapshot replay.
+
+The saved logs validate the input model through the firmware's internal angle and driver torque calculations. The
+captured SBI0 sequence and self-test data still trigger companion diagnostics. In the tested replays the firmware
+published fallback CAN values for angle, angle rate, and torque, and kept steering assist inhibited.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).

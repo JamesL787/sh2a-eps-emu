@@ -3,9 +3,10 @@ the per-car layout helpers fail cleanly without user files.   python3 tests/test
 import os, struct, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sh2a_emu"))
-import boot, sh2a, periph, paths, family, replay
+import boot, sh2a, periph, paths, family, replay, sensors
 
 
 def test_core_runs_handwritten_code():
@@ -188,6 +189,45 @@ def test_mazda_replay_uses_bus_frames_and_echoes_in_batch_order():
         (0x243, b"echo", "echo128"), (0x202, b"bus", "can0"),
     ]
     assert abs(frames[1][0] - frames[0][0] - round(0.005 * replay.F)) <= 1
+
+
+def test_mazda_sensor_signals_and_sbi0_checksum():
+    data = {"can0": [
+        (0, 0, 1, 0x086, struct.pack(">H6x", 16000)),
+        (0, 0, 1, 0x240, struct.pack(">B7x", 127)),
+        (500_000_000, 0, 1, 0x086, b"\xff" * 8),
+        (500_000_000, 0, 1, 0x240, b"\xff" * 8),
+        (1_000_000_000, 0, 1, 0x086, struct.pack(">H6x", 16010)),
+        (1_000_000_000, 0, 1, 0x240, struct.pack(">B7x", 135)),
+    ]}
+    angle, torque = replay.mazda_sensor_series(data)
+    assert angle.at(0.5) == 0.5 and torque.at(0.5) == 4
+    assert replay.mazda_sensor_series({"can0": [(0, 0, 1, 0x202, bytes(8))]}) == (None, None)
+
+    frame = list(range(0x1200, 0x120D))
+    machine = periph.CMachine(sh2a.CPU(), spi_master=True, sbi0_frame=frame)
+    with patch.object(machine, "now", return_value=0):
+        model = sensors.MazdaSensors(machine, replay.TimeMap(0, 1), replay.F, angle, torque, ke=90)
+        replay.setup_mazda_sbi0(machine, model, echo_torque=True, fix_checksum=True)
+    machine._pull_master()
+    master = machine.sbi[0].master
+    corrected = master["data"]
+    assert corrected[:10] == frame[:10]
+    assert corrected[10:12] == [0x1280, 0x1280]
+    assert corrected[-1] & 0xFF00 == frame[-1] & 0xFF00
+    assert sum(corrected) & 0xFF == 0xFF
+
+    now = 2 * replay.F
+    with patch.object(machine, "now", return_value=now):
+        master["on_frame"](master)
+    assert corrected[10] < 0x1280 < corrected[11]
+    assert sum(corrected) & 0xFF == 0xFF
+    with patch.object(machine.mtu, "tioc0a", return_value=1):
+        sample = machine.adcs[1].value_fn(4, now)
+        assert sample > 0x8000
+        assert machine.adcs[1].value_fn(5, now) == 0x8000
+    with patch.object(machine.mtu, "tioc0a", return_value=0):
+        assert machine.adcs[1].value_fn(4, now) == 0x10000 - sample
 
 
 def test_mtu2_synchronous_clear_and_adc_trigger():
