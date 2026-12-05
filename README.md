@@ -86,9 +86,29 @@ rejected their checksum. Cold and SRAM-seeded runs both reached SCI1 and stopped
 163.479 ms. Use `--no-spi-master` to reproduce the earlier PG02 wait and 162.645 ms underflow with this image.
 
 The SCI1 routine at `0x37680` performs a 37-byte clock-synchronous exchange. In both runs it wrote `0x00` as the first
-byte and waited at `0x376F8`–`0x376FC` for `SC1SR.RDRF` before reading `SC1RB`. The snapshot's 37-byte SCI1 receive buffer
+byte and waited at `0x376F8`–`0x376FC` for `SC1SR.RBFF` before reading `SC1RB`. The snapshot's 37-byte SCI1 receive buffer
 at `0xFFF8A8C9` contained only `0xFF`. The SCI1 peer and its timing remain unknown. The Python peripheral backend stops
-earlier at an unmodeled AD1 interrupt conversion. Mazda CAN replay and steering assist remain unvalidated.
+earlier at an unmodeled AD1 interrupt conversion.
+
+### 2025 Mazda CX-5 CAN replay
+
+Extract a saved openpilot segment with a checkout that provides `cereal`, then replay the extracted log with your flash
+and SRAM dumps.
+
+```bash
+export OPENPILOT_DIR=/path/to/openpilot
+"$OPENPILOT_DIR/.venv/bin/python" sh2a_emu/rlog_extract.py /path/to/rlog.zst cx5.pkl
+python3 sh2a_emu/replay.py cx5.pkl --target mazda-cx5 --img /path/to/cx5_flash.bin \
+    --sram-init /path/to/cx5_sram.bin --start 10 --dur 30 --out out/cx5-replay.pkl
+```
+
+Replay uses the C peripheral backend. The SCI1 stand-in repeats the 37 bytes from the snapshot using the emulated SCI
+clock. Incoming frames come from recorded bus 0 and its transmit echoes. Recorded EPS outputs `0x086`, `0x240`, and
+`0x241` are excluded from the inputs so the firmware can produce them itself. Frame times within a log batch are
+estimated from their recorded positions. The output pickle includes the emulated transmissions and CAN receive counts.
+
+This validates firmware execution and CAN frame flow with the captured serial reply. Mazda sensor and steering-assist
+behavior remain unvalidated.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).

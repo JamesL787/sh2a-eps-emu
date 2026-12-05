@@ -1,7 +1,7 @@
-"""M4 replay: feed a real openpilot drive (rlog extract, see rlog_extract.py) into the emulated Clarity EPS.
+"""Replay an extracted openpilot drive into the emulated EPS (see rlog_extract.py).
 
 Virtual time: the EPS boots from reset at virtual t=0; log time t_log maps to t_virt = BOOT + (t_log - t_start).
-Frames (CAN0 reception, periph.CANChannel.inject_rx):
+Clarity frames (CAN0 reception, periph.CANChannel.inject_rx):
   * bus-0 frames from the panda log (`can` src 0) minus everything the EPS itself transmits (IDs of the EPS's
     transmit mailboxes: 0x14A 0x18F 0x1AB 0x551 0x6A0-0x6A3 0x621-0x623 0x722 0x723 0x726 0x728 0x18DAF130);
     time = event time - BATCH + BATCH*(k+1)/n for the k-th of the n src-0 frames of a `can` event (panda batches
@@ -15,9 +15,10 @@ real EPS clock rate vs the log clock (from the 0x1AB period) and V0 chosen so th
 the real one (envelope-bounded estimate), i.e. the emulated background loop (which both polls 0xE4 and samples the
 telemetry) runs at the real loop's phase. openpilot's sends are injected at sendcan time + C_E4 (min observed
 send-to-echo-read latency). `--timing m4` reproduces the M4 mapping (V0 = BOOT, K = 1, sendcan + TX_LAT).
+Mazda uses the recorded bus-0 frames and transmit echoes in batch order, with a linear clock mapping.
 Usage: python3 replay.py replay_data/be_33.pkl --start 0 --dur 10 [--boot 1.0] [--out res.pkl]
 """
-import os, sys, time, pickle, argparse, collections
+import os, sys, time, pickle, argparse, collections, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boot, periph, sensors
 
@@ -25,6 +26,7 @@ H = os.path.dirname(os.path.abspath(__file__))
 import paths
 IMG_PTM = None        # default image: env SH2A_IMAGE
 EPS_TX_IDS = {0x14A, 0x18F, 0x1AB, 0x551, 0x6A0, 0x6A1, 0x6A2, 0x6A3, 0x621, 0x622, 0x623, 0x722, 0x723, 0x726, 0x728}
+MAZDA_EPS_TX_IDS = {0x086, 0x240, 0x241}  # CAN0 application TX mailboxes 49–51
 BATCH = 10e-3          # panda->pandad USB batch period (measured median 10.03 ms)
 TX_LAT = 0.5e-3        # sendcan publish -> bus (bounded by the echo: min observed sendcan->echo-batch latency 0.9 ms)
 F = periph.F_SYS
@@ -60,6 +62,36 @@ def build_frames(d, t_start, t_end, boot_s, tmap=None, tx_lat=None):
         out.append((int(tmap.virt(tl) * F), a, a > 0x7FF, False, b, "sendcan0"))
     out.sort(key=lambda f: f[0])
     return out
+
+
+def _logged_bus_zero(d):
+    streams = {0: iter(d["can0"]), 128: iter(d.get("echo128", ()))}
+    if not d.get("bus"):
+        for src, stream in streams.items():
+            for t, k, n, addr, data in stream:
+                yield t, k, n, addr, data, src
+        return
+    for t, pos, n, src, addr in d["bus"]:
+        if src not in streams: continue
+        frame = next(streams[src], None)
+        if frame is None or (t, addr) != (frame[0], frame[3]):
+            raise ValueError("CAN batch index does not match the recorded frames")
+        yield t, pos, n, addr, frame[4], src
+    if any(next(stream, None) is not None for stream in streams.values()):
+        raise ValueError("CAN batch index is missing recorded frames")
+
+
+def build_mazda_frames(d, tmap, duration):
+    t0 = seg_t0(d)
+    frames = []
+    for t, k, n, addr, data, src in _logged_bus_zero(d):
+        if src == 0 and addr in MAZDA_EPS_TX_IDS: continue
+        log_time = (t - t0) / 1e9 - BATCH + BATCH * (k + 1) / n
+        if tmap.start <= log_time < tmap.start + duration:
+            tag = "can0" if src == 0 else "echo128"
+            frames.append((int(tmap.virt(log_time) * F), addr, addr > 0x7FF, False, data, tag))
+    frames.sort(key=lambda frame: frame[0])
+    return frames
 
 
 D_1AB = 0.30e-3   # snapshot request -> 0x1AB end of frame on the bus: 0.40 ms if the bus is idle (0x6A3 8 B, then
@@ -168,6 +200,8 @@ def make_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("seg"); ap.add_argument("--start", type=float, default=0.0); ap.add_argument("--dur", type=float, default=5.0)
     ap.add_argument("--boot", type=float, default=1.0); ap.add_argument("--img", default=None)
+    ap.add_argument("--target", choices=boot.TARGETS, default="generic")
+    ap.add_argument("--sram-init", metavar="PATH", help="CX-5 SRAM snapshot providing boot and serial peer data")
     ap.add_argument("--out"); ap.add_argument("--no-sensors", action="store_true")
     ap.add_argument("--chunk", type=float, default=0.25)
     ap.add_argument("--ke", type=float, default=None, help="resolver electrical deg per steering deg (fitted)")
@@ -185,15 +219,42 @@ def make_parser():
     ap.add_argument("--amap", action="store_true", help="ANGLE MAP (sensors.py): resolver = KE_AMAP x A^-1(angle) and the reference 0xFFF894A2 set once after boot so 0xFFF87280 = -10 x angle (needs --standin-angle)")
     ap.add_argument("--standin-angle", action="store_true",
                     help="STAND-IN (off by default): set the steering-angle-valid byte 0xFFF872A6 = 1; see STANDIN_ANGLE")
-    ap.add_argument("--timing", choices=("m4b", "m4"), default="m4b", help="frame-time model (timing.py); m4 = M4 mapping")
+    ap.add_argument("--timing", choices=("m4b", "m4"), help="Clarity frame-time model (default: m4b)")
     ap.add_argument("--supply-model", action="store_true",
                     help="CURRENT (opt-in): power-up supply profile on AD1DR4/AD1DR16 + SBI0 partner switch-B echo; see SUPPLY_MODEL")
     ap.add_argument("--no-motor", action="store_true", help="CURRENT: disable the motor phase-current model (pre-CURRENT behaviour)")
     return ap
 
 
+def setup_mazda(a, stops):
+    with open(a.seg, "rb") as segment:
+        d = pickle.load(segment)
+    if not d.get("can0"):
+        raise ValueError("the segment contains no bus-0 CAN frames")
+    a.tmap = TimeMap(a.start, a.boot)
+    a.frames = build_mazda_frames(d, a.tmap, a.dur)
+    if not a.frames:
+        raise ValueError("no bus-0 replay frames in the requested time window")
+    motor_on = periph.MOTOR_ON
+    try:
+        periph.MOTOR_ON = False  # Clarity's phase-current model uses firmware-specific RAM cells.
+        b = boot.Boot(a.img, stops=stops, target=a.target, sram_path=a.sram_init, sci1_snapshot=True)
+    finally:
+        periph.MOTOR_ON = motor_on
+    can = b.m.can[0]
+    tx = []
+    can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))
+    can.inject_rx(a.frames)
+    a.standin = a.timing_info = None
+    a.timing = "logged"
+    return b, b.m, can, tx, None, d
+
+
 def setup(a, stops=()):
     """Build the machine for a replay: image, EEPROM, frames, sensors, SPI placeholders. Returns (b, m, can, tx, sens, d)."""
+    if getattr(a, "target", "generic") == "mazda-cx5":
+        return setup_mazda(a, stops)
+    a.timing = a.timing or "m4b"
     periph.EEPROM_IMAGE = open(paths.env_path("SH2A_EEPROM", "your 32 KiB EEPROM data-MAT dump (variant key block included)"), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
     d = pickle.load(open(a.seg, "rb"))
     global TX_LAT
@@ -306,9 +367,19 @@ def setup(a, stops=()):
 
 
 def main():
-    a = make_parser().parse_args()
+    parser = make_parser()
+    a = parser.parse_args()
+    mazda = a.target == "mazda-cx5"
+    if mazda and not a.sram_init: parser.error("--target mazda-cx5 requires --sram-init")
+    if mazda and a.timing: parser.error("--timing applies to Clarity replays")
+    if mazda and (not all(math.isfinite(v) for v in (a.start, a.boot, a.dur, a.chunk)) or
+                  a.boot < 0 or min(a.dur, a.chunk) <= 0):
+        parser.error("replay times must be finite, boot must be nonnegative, and duration and chunk must be positive")
     probes = [int(x, 16) for x in a.probe.split(",") if x]
-    b, m, can, tx, sens, d = setup(a, probes)
+    try:
+        b, m, can, tx, sens, d = setup(a, probes)
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
     hits = collections.Counter()
     if a.wwatch: wlo, whi, wmask = (int(x, 16) for x in a.wwatch.split(",")); b.cpu.wwatch(wlo, whi, 8_000_000)
     def on_stop(bb, pc):
@@ -332,21 +403,23 @@ def main():
     if a.wwatch:
         c = collections.Counter((hex(pc), hex(ad), bool(v & wmask)) for pc, ad, n, v in b.cpu.wwatch_log())
         for k, v in sorted(c.items()): print("WWATCH", k, v)
-    res = {"standin_supply": a.standin, "timing": a.timing, "V0": a.tmap.V0, "K": a.tmap.K, "timing_info": a.timing_info,
-           "tx_lat": TX_LAT, "seg": a.seg, "start": a.start, "dur": a.dur, "boot": a.boot, "tx": tx, "F": F, "reason": b.reason,
+    res = {"target": a.target, "standin_supply": a.standin, "timing": a.timing, "V0": a.tmap.V0, "K": a.tmap.K, "timing_info": a.timing_info,
+           "tx_lat": None if mazda else TX_LAT, "seg": a.seg, "start": a.start, "dur": a.dur, "boot": a.boot, "tx": tx,
+           "rx_scheduled": len(a.frames), "F": F, "reason": b.reason,
            "rx_stored": dict(can.rx_stored), "rx_unmatched": dict(can.rx_unmatched), "rx_lost": dict(can.rx_lost),
            "rx_dropped": dict(can.rx_dropped), "irq": dict(m.intc.accepted), "wall": time.time() - t_wall,
            "t_end": m.now(), "sensor_info": sens.info() if sens else None, "notes": m.notes[-50:],
            "ram": bytes(b.cpu.read(0xFFF80000 + i, 1) for i in range(0x10000))}
     out = a.out or paths.out("replay_out", f"{os.path.basename(a.seg)[:-4]}_s{a.start:g}_d{a.dur:g}.pkl")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     pickle.dump(res, open(out, "wb"))
     print("rx stored:", sorted((hex(k[0]), v) for k, v in can.rx_stored.items()))
     print("rx unmatched:", sorted((hex(k[0]), v) for k, v in can.rx_unmatched.items()))
     print("rx lost (overwritten):", sorted((hex(k[0]), v) for k, v in can.rx_lost.items()))
     print("tx by mailbox:", collections.Counter(j for t, j, mb in tx))
     print("wrote", out)
+    if mazda and (m.now() < end or b.reason != "virtual-time budget reached"): return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

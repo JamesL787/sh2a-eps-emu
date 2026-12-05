@@ -47,9 +47,10 @@ static void h_put(hent_t *h, u32 key, int v) {
     h[i].key = key; h[i].val = v + 1;
 }
 
-/* SCI (§16, async) for THR/TJB: H'FFFF6000 + i*H'100: SCnMD +0, SCnBR +1, SCnCR +2, SCnTB +3, SCnSR +4, SCnRB +5, SCnEMD +8.
-   Lazy: a TB write starts one character; at its end TDRE/TEND set and, if RE, RB = the placeholder peer's byte with RDRF. */
-typedef struct { u32 base, md, br, cr, sr, rb, tb, emd, sr_read; i64 tx_done; int tx_busy; u64 bytes; } sci_t;
+/* SCI (§17): H'FFFF6000 + i*H'100. A TB write starts one character. At completion TBEF/TEND are set and,
+   if receive is enabled, the peer's byte is placed in RB and RBFF is set. */
+typedef struct { u32 base, md, br, cr, sr, rb, tb, emd, sr_read; i64 tx_done; int tx_busy; u64 bytes;
+                 uint8_t reply[64]; int reply_len, reply_pos; } sci_t;
 typedef struct { u32 addr; int width; u32 reset; int owner; u32 val; int written; } preg_t;
 
 /* ---------------------------------------------------------------- device state */
@@ -110,7 +111,7 @@ typedef struct pm_s {
     int mot_ext; double mot_vext;   /* TJB_POWER (opt-in, pm_motor_ext): 0 = Clarity enable cell 0xFFF8891A & mMask + live/supply Vbus
                                        (default, unchanged); 1 = host says bridge off; 2 = host says on, gated by PD0-5 on MTU */
     int sup_on; double sup_v; i64 sup_t; double sup_ramp, sup_vmain, sup_pre, sup_tau[3];
-    sci_t sci[4]; int sci_on;     /* SCI model only when enabled (pm_sci_enable): Clarity runs keep the generic store */
+    sci_t sci[4]; u32 sci_mask;  /* one bit per modeled SCI channel */
 } pm_t;
 
 static void strict(pm_t *p, const char *fmt, ...) {
@@ -1083,16 +1084,19 @@ static void sbi_write(pm_t *p, int i, u32 a, int n, u32 v) {
 }
 
 /* ================================================================= CAN */
-static int can_m32(pm_t *p, can_t *cn, int ci, u32 o, u32 *out, int raise) {
+static int can_m32(pm_t *p, can_t *cn, int ci, u32 o, int required, u32 *out, int raise) {
     u32 v = 0;
     for (int k = 0; k < 4; k++) {
-        if (o + k >= 0x440 || !cn->memw[o + k]) { if (raise) strict(p, "CAN%d: reception needs never-written byte %#x", ci, cn->base + o + k); return 0; }
+        if (o + k >= 0x440 || (k < required && !cn->memw[o + k])) {
+            if (raise) strict(p, "CAN%d: reception needs never-written byte %#x", ci, cn->base + o + k);
+            return 0;
+        }
         v = (v << 8) | cn->mem[o + k];
     }
     *out = v; return 1;
 }
 static int can_bit32(pm_t *p, can_t *cn, int ci, u32 olo, u32 ohi, int j, int *out, int raise) {
-    u32 v; if (!can_m32(p, cn, ci, j < 32 ? olo : ohi, &v, raise)) return 0;
+    u32 v; if (!can_m32(p, cn, ci, j < 32 ? olo : ohi, 4, &v, raise)) return 0;
     *out = (v >> (j & 31)) & 1; return 1;
 }
 static int can_mier(pm_t *p, can_t *cn, int ci, int j) { int b; if (!can_bit32(p, cn, ci, 0x43C, 0x42C, j, &b, 0)) return 0; return b; }
@@ -1141,23 +1145,27 @@ static void can_store(pm_t *p, can_t *cn, int ci, int j, canfr_t *f, u32 fid, u3
 }
 static void can_receive(pm_t *p, can_t *cn, int ci, canfr_t *f) {
     if (cn->mode != 0 || cn->slp) { can_rlog(cn, f->ident, f->ext, 1); return; }
-    if (cn->ctlr & 1) { strict(p, "CAN%d FIFO mailbox mode reception not modeled", ci); return; }
+    int fifo_mode = cn->ctlr & 1;
+    if (fifo_mode && (cn->regs[0x548] & 1)) { strict(p, "CAN%d receive FIFO not modeled", ci); return; }
     int idfm = (cn->ctlr >> 1) & 3;
     if (idfm == 3) { strict(p, "CAN%d IDFM=11 (do not use)", ci); return; }
     if ((idfm == 0 && f->ext) || (idfm == 1 && !f->ext)) { can_rlog(cn, f->ident, f->ext, 2); return; }
     u32 fid = f->ext ? (f->ident & 0x1FFFFFFF) : ((f->ident & 0x7FF) << 18);
     u32 base_mask = f->ext ? 0x1FFFFFFF : 0x1FFC0000;
-    for (int j = 0; j < 64; j++) {
+    int mailbox_count = fifo_mode ? 56 : 64;
+    for (int j = 0; j < mailbox_count; j++) {
         uint8_t ctl = cn->mctl[j];
         if (j < 32) { if (!(ctl & 0x40)) continue; }
         else if ((ctl & 0xC0) != 0x40) continue;
         if ((cn->oneshot >> j) & 1) continue;
-        u32 mb; if (!can_m32(p, cn, ci, 16 * j, &mb, 1)) return;
+        /* IDE, RTR and SID fit in the high halfword; standard firmware can leave the rest undefined. */
+        u32 mb; if (!can_m32(p, cn, ci, 16 * j, 2, &mb, 1)) return;
         if (idfm == 2 && (int)((mb >> 31) & 1) != (int)f->ext) continue;
         if ((int)((mb >> 30) & 1) != (int)f->rtr) continue;
+        if (f->ext && !can_m32(p, cn, ci, 16 * j, 4, &mb, 1)) return;
         u32 cm = base_mask; int b;
         if (!can_bit32(p, cn, ci, 0x438, 0x428, j, &b, 1)) return;
-        if (!b) { u32 mk; if (!can_m32(p, cn, ci, can_mkr_off(j), &mk, 1)) return; cm &= mk; }
+        if (!b) { u32 mk; if (!can_m32(p, cn, ci, can_mkr_off(j), 4, &mk, 1)) return; cm &= mk; }
         if ((fid ^ mb) & cm) continue;
         can_store(p, cn, ci, j, f, fid, mb); return;
     }
@@ -1301,8 +1309,8 @@ static void ports_write(pm_t *p, u32 a, int n, u32 v) {
     if (isdr) p->port[k].dr = v & 0xFFFF; else p->port[k].pr = v & 0xFFFF;
 }
 
-/* ================================================================= SCI (THR/TJB) */
-/* PLACEHOLDER peer: echo (RB = the byte just sent). The peer on the TJB's SCI1 and its protocol are unknown. */
+/* ================================================================= SCI */
+/* The original stand-in echoes each transmitted byte. An offline replay can supply a captured reply. */
 static i64 sci_char_time(pm_t *p, sci_t *s) {
     if (s->md & 0x80) {                                   /* clocked synchronous: 8 bits, B = Pphi / (8 * 2^(2n-1) * (N+1)) */
         int n = s->md & 3; return (i64)8 * ((i64)4 << (2 * n)) * ((i64)s->br + 1) * p->pba_div;
@@ -1314,20 +1322,34 @@ static i64 sci_char_time(pm_t *p, sci_t *s) {
 static void sci_update(pm_t *p, sci_t *s, i64 now) {
     if (s->tx_busy && now >= s->tx_done) {
         s->tx_busy = 0; s->sr |= 0x84; s->bytes++;
-        if (s->cr & 0x10) { if (s->sr & 0x40) s->sr |= 0x20; else { s->rb = s->tb; s->sr |= 0x40; } }
+        if (s->cr & 0x10) {
+            u32 data = s->tb;
+            if (s->reply_len) {
+                data = s->reply[s->reply_pos];
+                s->reply_pos = (s->reply_pos + 1) % s->reply_len;
+            }
+            if (s->sr & 0x40) s->sr |= 0x20;
+            else { s->rb = data; s->sr |= 0x40; }
+        }
     }
 }
 static u32 sci_read(pm_t *p, int i, u32 a, int n) {
     sci_t *s = &p->sci[i]; u32 o = a - s->base; sci_update(p, s, now_(p));
     switch (o) { case 0: return s->md; case 1: return s->br; case 2: return s->cr; case 3: return s->tb;
-                 case 4: s->sr_read = s->sr; return s->sr; case 5: return s->rb; case 8: return s->emd; }
+                 case 4: s->sr_read = s->sr; return s->sr;
+                 case 5: s->sr &= ~0x40u; return s->rb;  /* reading RB clears RBFF (§17.2.6) */
+                 case 8: return s->emd; }
     return 0;
 }
 static void sci_write(pm_t *p, int i, u32 a, int n, u32 v) {
     sci_t *s = &p->sci[i]; u32 o = a - s->base; sci_update(p, s, now_(p)); v &= 0xFF;
     switch (o) {
     case 0: s->md = v; return; case 1: s->br = v; return;
-    case 2: s->cr = v; if (v & 0xC4) strict(p, "SCI%d interrupts (TIE/RIE/TEIE) not modeled", i); return;
+    case 2:
+        if (!(s->cr & 0x20) && (v & 0x20)) s->reply_pos = 0;
+        s->cr = v;
+        if (v & 0xC4) strict(p, "SCI%d interrupts (TIE/RIE/TEIE) not modeled", i);
+        return;
     case 3: s->tb = v; if (s->cr & 0x20) { s->sr &= ~0x84u; s->tx_busy = 1; s->tx_done = now_(p) + sci_char_time(p, s); } return;
     case 4: s->sr = (s->sr & (v | ~s->sr_read | 0x07u)) & 0xFF; return;                 /* clear: write 0 after reading 1 */
     case 8: s->emd = v; if (v) strict(p, "SCI%d SCnEMD=%#x not modeled", i, v); return;
@@ -1403,7 +1425,6 @@ static int pm_claims(pm_t *p, u32 a, int n) {
     if (a >= 0xFFFD999Au && a <= 0xFFFD9C88u && n == 2 && !(a & 1)) return OW_INTC;
     if (a >= 0xFFFD9800u && a < 0xFFFD9978u && n == 1) return OW_INTC;
     for (int i = 0; i < 6; i++) if (a >= p->can[i].base && a < p->can[i].base + 0x800) return OW_CAN0 + i;
-    if (p->sci_on) for (int i = 0; i < 4; i++) if (a >= p->sci[i].base && a < p->sci[i].base + 0x10 && n == 1) return OW_SCI0 + i;
     for (int i = 0; i < 4; i++) if (a == p->sbi[i].base + 4 && n == 2) {
         if (store_get(p, p->sbi[i].base + 0xB, 0) & 0x20) { strict(p, "SBiDR word access with SPLW=1 (longword frames)"); return -2; }
         return OW_SBI0 + i;
@@ -1418,8 +1439,9 @@ static int pm_access(cpu_t *c, u32 a, int n, int w, u32 v, u32 *out) {
     u32 r = 0;
     int idx = h_get(p->rh, a);
     p->acc_a = a; p->acc_n = n; p->acc_w = w;
-    if (p->sci_on && a >= 0xFFFF6000u && a < 0xFFFF6400u && (a & 0xF0) == 0 && n == 1) {      /* SCI model (TJB) first */
-        int i = (a >> 8) & 3; if (w) sci_write(p, i, a, n, v); else r = sci_read(p, i, a, n);
+    int sci = (a >> 8) & 3;
+    if ((p->sci_mask & (1u << sci)) && a >= 0xFFFF6000u && a < 0xFFFF6400u && (a & 0xF0) == 0 && n == 1) {
+        if (w) sci_write(p, sci, a, n, v); else r = sci_read(p, sci, a, n);
     } else if (idx >= 0 && p->reg[idx].width == n) {
         int ow = p->reg[idx].owner; if (ow == OW_PY) return 0;
         if (w) dev_write(p, ow, a, n, v); else r = dev_read(p, ow, a, n);
@@ -1518,7 +1540,16 @@ void pm_mtu_map(cpu_t *c, u32 addr, int ch, int field) { h_put(P_(c)->mh, addr, 
 void pm_mtu_ch(cpu_t *c, int ch, int grmask) { P_(c)->ch[ch].valid = 1; P_(c)->ch[ch].grmask = grmask; }
 void pm_mtu_vec(cpu_t *c, int ch, int bit, int vec) { pm_t *p = P_(c); p->ch[ch].vec[bit] = vec; p->lvl_ch[vec] = ch; p->lvl_bit[vec] = bit; }
 void pm_level_type(cpu_t *c, int vec) { P_(c)->level_type[vec] = 1; }
-void pm_sci_enable(cpu_t *c) { P_(c)->sci_on = 1; }       /* THR/TJB: SCI channels modeled (placeholder echo peer) */
+void pm_sci_enable(cpu_t *c) { P_(c)->sci_mask = 0xF; }   /* THR/TJB echo peer */
+int pm_sci_reply(cpu_t *c, int i, const uint8_t *data, int n) {
+    pm_t *p = P_(c);
+    if (i < 0 || i >= 4 || n < 1 || n > (int)sizeof(p->sci[i].reply)) return -1;
+    sci_t *s = &p->sci[i];
+    memcpy(s->reply, data, n);
+    s->reply_len = n; s->reply_pos = 0;
+    p->sci_mask |= 1u << i;
+    return 0;
+}
 void pm_adc_live(cpu_t *c, int unit, int ch, int v) { P_(c)->adc[unit].live[ch] = v; }
 void pm_adc_vmode(cpu_t *c, int unit, int mode) { P_(c)->adc[unit].vmode = mode; }
 void pm_set_clock(cpu_t *c, i64 base_sys, i64 base_cyc, u32 ccdr, u32 pbcdr) {
@@ -1613,7 +1644,7 @@ void pm_can_inject(cpu_t *c, int ci, int n, const i64 *t, const u32 *ident, cons
     can_t *cn = &P_(c)->can[ci];
     int pend = cn->rx_n - cn->rx_pos, tot = pend + n;
     canfr_t *nf = malloc(sizeof(canfr_t) * (tot ? tot : 1));
-    memcpy(nf, cn->rx + cn->rx_pos, sizeof(canfr_t) * pend);
+    if (pend) memcpy(nf, cn->rx + cn->rx_pos, sizeof(canfr_t) * pend);
     for (int k = 0; k < n; k++) { canfr_t *f = &nf[pend + k]; f->t = t[k]; f->ident = ident[k]; f->ext = ext[k]; f->rtr = rtr[k]; f->dlc = dlc[k];
         memcpy(f->data, data + 8 * k, 8); }
     for (int i = 1; i < tot; i++) {                       /* stable sort by t (Python list.sort key=t) */

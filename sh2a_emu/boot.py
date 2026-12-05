@@ -20,6 +20,8 @@ RAM_BASE, RAM_SIZE = 0xFFF80000, 0x10000
 MAZDA_FLASH_SIZE, MAZDA_SRAM_DATA_SIZE = 0x60000, 0xC000
 MAZDA_SBI0_RX_OFFSET = 0xA826  # DMA4 destination relative to RAM_BASE
 MAZDA_SBI0_FRAME_WORDS = 13    # DMA4 transfers 0x1A bytes in 16-bit units
+MAZDA_SCI1_RX_OFFSET = 0xA8C9
+MAZDA_SCI1_REPLY_BYTES = 37
 
 
 def load_names():
@@ -33,7 +35,8 @@ def load_names():
 
 
 class Boot:
-    def __init__(self, img_path=None, stops=(), watch=(), spi_master=None, *, target="generic", sram_path=None):
+    def __init__(self, img_path=None, stops=(), watch=(), spi_master=None, *, target="generic",
+                 sram_path=None, sci1_snapshot=False):
         if target not in TARGETS:
             raise ValueError(f"unknown boot target: {target}")
         mazda = target == "mazda-cx5"
@@ -64,6 +67,8 @@ class Boot:
 
         if spi_master is None:
             spi_master = mazda
+        if sci1_snapshot and (not mazda or not ram or not periph.C_PERIPH):
+            raise ValueError("SCI1 snapshot replay requires the Mazda CX-5 target, an SRAM dump and the C peripheral backend")
         frame = None
         if mazda and spi_master:
             size = MAZDA_SBI0_FRAME_WORDS
@@ -75,6 +80,9 @@ class Boot:
         self.ram = c.add_region(RAM_BASE, ram, size=RAM_SIZE)
         self.m = periph.Machine(c, load_names(), spi_master=spi_master,
                                sbi0_frame=frame, sbi0_ready_bit=2 if mazda else 1)
+        if sci1_snapshot:
+            end = MAZDA_SCI1_RX_OFFSET + MAZDA_SCI1_REPLY_BYTES
+            self.m.set_sci_reply(1, ram[MAZDA_SCI1_RX_OFFSET:end])
         c.s.pc, c.s.r[15] = struct.unpack_from(">II", self.img)         # §6.2 reset: PC = @H'0, SP = @H'4
         c.s.sr = 0xF0; c.s.vbr = 0                                      # Table 2.2: SR.I = 1111, VBR = 0
         self.stops = sorted(set(stops))                                 # PCs to count (hit counter + timestamps)

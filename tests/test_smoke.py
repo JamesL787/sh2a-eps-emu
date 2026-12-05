@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sh2a_emu"))
-import boot, sh2a, periph, paths, family
+import boot, sh2a, periph, paths, family, replay
 
 
 def test_core_runs_handwritten_code():
@@ -127,6 +127,67 @@ def test_can_control_and_status_byte_access():
         assert cpu.read(ctlr, 2) == 0x0503
         assert cpu.read(status + 1, 1) == 0
         assert machine.stop_reason is None
+
+
+def test_normal_can_mailbox_reception_in_fifo_mode():
+    for c_periph in (False, True):
+        with patch.object(periph, "C_PERIPH", c_periph):
+            cpu = sh2a.CPU()
+            machine = periph.Machine(cpu)
+        base = 0xFF600000
+        ident = 0x123
+        reserved = 0x456
+        for offset, width, value in (
+            (0x540, 2, 0x0105),                     # reset, mixed ID format, FIFO mode
+            (0, 2, ident << 2),                     # standard ID in the high halfword only
+            (0x438, 4, 1), (0x500, 1, 0x40),       # exact match and receive enabled in MB0
+            (16 * 60, 2, reserved << 2), (0x53C, 1, 0x40),
+            (0x540, 2, 0x0805),                     # operation mode, receive FIFO disabled
+        ):
+            assert cpu.write(base + offset, width, value) == 0
+        can = machine.can[0]
+        can.inject_rx([
+            (1, ident, True, False, b"wrong", None),
+            (2, reserved, False, False, b"unused", None),
+            (3, ident, False, False, b"data", None),
+        ])
+        cpu.s.cycles = 1
+        machine.sync()
+        assert can.rx_stored == {(ident, False): 1}
+        assert can.rx_unmatched == {(ident, True): 1, (reserved, False): 1}
+        assert cpu.read(base + 6, 2) == int.from_bytes(b"da", "big")
+
+
+def test_sci_captured_reply_and_receive_flag():
+    cpu = sh2a.CPU()
+    machine = periph.CMachine(cpu)
+    machine.set_sci_reply(1, b"\x57\x81")
+    base = 0xFFFF6100
+    assert cpu.write(base, 1, 0x80) == 0          # synchronous mode
+    assert cpu.write(base + 1, 1, 4) == 0        # bit rate divisor used by Mazda
+    assert cpu.write(base + 2, 1, 0x30) == 0      # transmit and receive enabled
+    for expected in (0x57, 0x81, 0x57):
+        assert cpu.write(base + 3, 1, 0x12) == 0
+        assert not cpu.read(base + 4, 1) & 0x40
+        cpu.s.cycles += 1000
+        assert cpu.read(base + 4, 1) & 0x40
+        assert cpu.read(base + 5, 1) == expected
+        assert not cpu.read(base + 4, 1) & 0x40
+
+
+def test_mazda_replay_uses_bus_frames_and_echoes_in_batch_order():
+    first, next_event = 10**9, 10**9 + 20_000_000
+    data = {
+        "can0": [(first, 0, 1, 0x240, b"eps"), (next_event, 0, 1, 0x202, b"bus")],
+        "echo128": [(next_event, 0, 1, 0x243, b"echo")],
+        "bus": [(first, 0, 1, 0, 0x240), (next_event, 0, 2, 128, 0x243), (next_event, 1, 2, 0, 0x202)],
+        "sendcan0": [(next_event, 0x243, b"planned")],
+    }
+    frames = replay.build_mazda_frames(data, replay.TimeMap(0, 1), 1)
+    assert [(frame[1], frame[4], frame[5]) for frame in frames] == [
+        (0x243, b"echo", "echo128"), (0x202, b"bus", "can0"),
+    ]
+    assert abs(frames[1][0] - frames[0][0] - round(0.005 * replay.F)) <= 1
 
 
 def test_mtu2_synchronous_clear_and_adc_trigger():

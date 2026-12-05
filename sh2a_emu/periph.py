@@ -1051,7 +1051,7 @@ class CANChannel(Device):
     CiRFCR, CiTFCR, CiTCR, CiECSR (§20.4.1). Mailboxes CiMBj (H'000-H'3FF), masks CiMKR0-9 (H'400-41F, 430/434),
     CiFIDCR0/1 (420/424), CiMKIVLR0/1 (438/428), CiMIER0/1 (43C/42C) are storage. After reset: sleep + reset (H'0500).
 
-    M4 reception (normal mailbox mode only, §20.7 / §20.8.1 / Table 20.17):
+    M4 reception (normal mailboxes, §20.7 / §20.8.1 / Table 20.17):
       * a frame is offered at its end-of-frame time (host inject_rx) in CAN operation mode (not sleep);
       * receive mailboxes: j<32 with RECREQ=1; j>=32 with TRMREQ=0, RECREQ=1; one-shot mailboxes receive once;
       * IDFM: standard-only / extended-only / mixed (mailbox IDE must equal the frame's); RTR must match;
@@ -1086,11 +1086,12 @@ class CANChannel(Device):
     def claims(self, a, n):
         return self.base <= a < self.base + 0x800
     # ---- helpers
-    def _m32(self, o):
+    def _m32(self, o, required=4):
         v = 0
         for k in range(4):
-            if (o + k) not in self.mem: raise StrictStop(f"CAN{self.i}: reception needs never-written byte {self.base + o + k:#x}")
-            v = (v << 8) | self.mem[o + k]
+            if k < required and (o + k) not in self.mem:
+                raise StrictStop(f"CAN{self.i}: reception needs never-written byte {self.base + o + k:#x}")
+            v = (v << 8) | self.mem.get(o + k, 0)
         return v
     def _bit32(self, o_lo, o_hi, j):
         return (self._m32(o_lo if j < 32 else o_hi) >> (j & 31)) & 1
@@ -1138,21 +1139,25 @@ class CANChannel(Device):
         key = (ident, ext)
         self.rx_log[key] += 1
         if self.mode != "operation" or self.slp: self.rx_dropped[key] += 1; return None
-        if self.ctlr & 1: raise StrictStop(f"CAN{self.i} FIFO mailbox mode reception not modeled")
+        fifo_mode = self.ctlr & 1
+        if fifo_mode and self.regs[0x548] & 1:
+            raise StrictStop(f"CAN{self.i} receive FIFO not modeled")
         idfm = (self.ctlr >> 1) & 3
         if idfm == 3: raise StrictStop(f"CAN{self.i} IDFM=11 (do not use)")
         if (idfm == 0 and ext) or (idfm == 1 and not ext): self.rx_unmatched[key] += 1; return None
         fid = (ident & 0x1FFFFFFF) if ext else ((ident & 0x7FF) << 18)
         base_mask = 0x1FFFFFFF if ext else 0x1FFC0000
-        for j in range(64):
+        # FIFO mode reserves MB56–63. Normal mailboxes still receive with RFCR.RFE cleared.
+        for j in range(56 if fifo_mode else 64):
             ctl = self.mctl[j]
             if j < 32:
                 if not (ctl & 0x40): continue
             elif (ctl & 0xC0) != 0x40: continue
             if j in self.oneshot_done: continue
-            mb = self._m32(16 * j)
+            mb = self._m32(16 * j, required=2)  # IDE, RTR and SID are all in the high halfword
             if idfm == 2 and ((mb >> 31) & 1) != int(ext): continue
             if ((mb >> 30) & 1) != int(rtr): continue
+            if ext: mb = self._m32(16 * j)
             cm = base_mask
             if not self._bit32(0x438, 0x428, j): cm &= self._m32(self._mkr_off(j))
             if (fid ^ mb) & cm: continue
@@ -2081,6 +2086,7 @@ for _fn, _args, _res in [
         ("pm_set_pycb", [_vp, PYCB], None), ("pm_port_def", [_vp, _u32, _u32, _u32, _int], None),
         ("pm_pin", [_vp, _int, _int, _int, _i64], None), ("pm_pin_input", [_vp, _int, _int, _i64], None),
         ("pm_set_wdt", [_vp, _int, _i64], None), ("pm_set_max", [_vp, _int, _i64], None),
+        ("pm_sci_reply", [_vp, _int, _P(_C.c_uint8), _int], _int),
         ("pm_master_setup", [_vp, _int, _i64, _i64, _i64, _i64, _i64], None),
         ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
         ("pm_sens_setup", [_vp, _P(_dbl), _P(_dbl), _int, _P(_dbl), _P(_dbl), _int], None),
@@ -2369,6 +2375,12 @@ class CMachine(Machine):
         self.fast_enabled = False; self.fast_regs = {}; self._fast_ck = None
         self.max_sys = None
         self._push_wdt()
+
+    def set_sci_reply(self, channel, data):
+        """Replay one captured receive byte for each transmitted byte in a synchronous exchange."""
+        reply = (_C.c_uint8 * len(data)).from_buffer_copy(data)
+        if _L.pm_sci_reply(self._p, channel, reply, len(reply)) != 0:
+            raise ValueError("SCI replay requires a channel from 0 to 3 and a reply of 1 to 64 bytes")
 
     # ---- C plumbing
     def _c_call(self, fn, *args):
