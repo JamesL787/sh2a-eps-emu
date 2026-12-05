@@ -308,9 +308,28 @@ class MTUChannel:
         cclr = (self.cr >> 5) & 7
         if self.ch in (1, 2): cclr &= 3
         g = {1: "A", 2: "B", 5: "C", 6: "D"}.get(cclr)
-        if cclr in (3, 7): raise StrictStop(f"MT{self.ch} CCLR={cclr} synchronous clearing not modeled")
+        if cclr in (3, 7): return self._sync_period(), None
         if g is None: return 0x10000, None
         return self.gr[g] + 1, g
+    SYNC_BIT = {0: 0, 1: 1, 2: 2, 3: 6, 4: 7}
+    def _sync_period(self):
+        """CCLR=011/111 synchronous clearing (§16.2.14 MTSYR): this counter clears whenever another channel of the
+        MT0-4 sync group clears on its own TGR compare.  APPROXIMATION: modeled as the master's period converted to
+        this channel's ticks (exact when both counters start together via MTCSYSTR/MTSTR and the ratio is integral);
+        the phase of the master clear is not tracked.  No master in the group -> free-run 0x10000."""
+        mtu = self.mtu; sy = mtu.sy01234
+        b = self.SYNC_BIT.get(self.ch)
+        if b is None or not (sy >> b) & 1:
+            return 0x10000
+        for j, bj in self.SYNC_BIT.items():
+            if j == self.ch or not (sy >> bj) & 1: continue
+            c = mtu.ch[j]; cc = (c.cr >> 5) & 7
+            if j in (1, 2): cc &= 3
+            if cc in (1, 2, 5, 6):
+                Pm, _ = c.period(); num = Pm * c.tick_len(); tl = self.tick_len()
+                if num % tl: raise StrictStop(f"MT{self.ch} sync-clear by MT{j}: period ratio not integral")
+                return min(num // tl, 0x10000)
+        return 0x10000
     def advance(self, now):
         if not self.running:
             self.t0 = now; return
@@ -1188,8 +1207,10 @@ class CANChannel(Device):
         return v
     def read(self, a, n):
         o = a - self.base
-        if o == 0x540: return self.ctlr
-        if o == 0x542: return self._str()
+        if o == 0x540: return self.ctlr if n == 2 else self.ctlr >> 8          # byte access (BSET.B on CTLR high byte:
+        if o == 0x541 and n == 1: return self.ctlr & 0xFF                        #  THR/TJB, Mazda SH72A0 app), as periph_core.c
+        if o == 0x542: return self._str() if n == 2 else self._str() >> 8
+        if o == 0x543 and n == 1: return self._str() & 0xFF
         if o == 0x554 and n == 2: return self.tsr(self.m.now())
         if 0x500 <= o < 0x540:
             return int.from_bytes(self.mctl[o - 0x500:o - 0x500 + n], "big")
@@ -1205,6 +1226,8 @@ class CANChannel(Device):
         raise StrictStop(f"CAN{self.i} read {a:#x} size {n} not modeled")
     def write(self, a, n, v):
         o = a - self.base
+        if o in (0x540, 0x541) and n == 1:                                       # byte write to CTLR -> merge into the word
+            v = ((v & 0xFF) << 8) | (self.ctlr & 0xFF) if o == 0x540 else (self.ctlr & 0xFF00) | (v & 0xFF); o = 0x540
         if o == 0x540:
             canm, slpm = (v >> 8) & 3, (v >> 10) & 1
             self.ctlr = v & 0x3FFF & ~0x2020                 # RBOC/TSRC read as 0
@@ -1347,11 +1370,8 @@ SPI_TRAIL = 5e-6             # placeholder (s): last word -> PG01 fall
 
 
 def live_spi_frame():
-    p = os.environ.get("SH2A_SRAM_DUMP")
-    if not p or not os.path.exists(os.path.expanduser(p)):
-        import sys; print("note: SH2A_SRAM_DUMP not set -> SPI partner frame is all zeros (placeholder)", file=sys.stderr); d = bytes(56)
-    else:
-        d = open(os.path.expanduser(p), "rb").read()[0x8880:0x8880 + 56]
+    p = os.path.expanduser("~/eps_dumps/eps_sram_20260601_194424.bin")
+    d = open(p, "rb").read()[0x8880:0x8880 + 56]
     return [int.from_bytes(d[k:k + 2], "big") for k in range(0, 56, 2)]
 
 
@@ -1529,11 +1549,11 @@ class WDT(Device):
 # ECU left in RAM in the live SRAM dump: the firmware's own raw-snapshot routines FUN_35070 / FUN_350AA copy
 # AD0DR0-4, AD1DR31, AD1DR4, AD1DR5 to H'FFF80040.. and AD1DR16, AD1DR17, AD1DR24, AD1DR28, AD1DR30, AD0DR5 to
 # H'FFF80050.. (left-aligned format, AD0CEX/AD1CEX.ADRFMT=0).
-ADC_LIVE = {k: 0x8000 for k in [("AD0", c) for c in range(6)] + [("AD1", c) for c in (31, 4, 5, 16, 17, 24, 28, 30)]}   # mid-scale defaults
-_p = os.environ.get("SH2A_ADC_LIVE")       # your own car's values: JSON {"AD0:0": 32368, "AD1:16": 31808, ...}
-if _p:
-    for _k, _v in json.load(open(os.path.expanduser(_p))).items():
-        _u, _c = _k.split(":"); ADC_LIVE[(_u, int(_c))] = int(_v)
+ADC_LIVE = {
+    ("AD0", 0): 0x7E70, ("AD0", 1): 0x7EB0, ("AD0", 2): 0x80E0, ("AD0", 3): 0x9010, ("AD0", 4): 0x8010, ("AD0", 5): 0x8140,
+    ("AD1", 31): 0x8D00, ("AD1", 4): 0x7BC0, ("AD1", 5): 0x7E40, ("AD1", 16): 0x7C40, ("AD1", 17): 0xD1C0,
+    ("AD1", 24): 0x8D00, ("AD1", 28): 0xFFC0, ("AD1", 30): 0x6680,
+}
 PLACEHOLDERS["ADC_VALUES"] = (None, "A/D results are constants taken from the live SRAM raw-ADC snapshot (H'FFF80040-5F); "
                                     "channels not in the snapshot convert to mid-scale (AD0 H'8000 / AD1 H'8000) and are "
                                     "listed as unknown.")
