@@ -1,6 +1,6 @@
 """M4: extract what the EPS replay needs from an openpilot rlog segment (run with the openpilot venv python).
 
-Usage: <venv python> rlog_extract.py SEG_DIR OUT.pkl      (SEG_DIR contains rlog.zst)
+Usage: <venv python> rlog_extract.py SEG_DIR_OR_RLOG OUT.pkl
        <venv python> rlog_extract.py --summary ROUTE_GLOB...  (engagement / lateral-activity summary per segment)
 Output pickle dict:
   can0    : [(t_event_ns, k, n, addr, bytes)]   bus 0 frames (panda src 0) in event order; k = index of the frame among
@@ -10,28 +10,43 @@ Output pickle dict:
   carState: [(t, steeringAngleDeg, steeringRateDeg, steeringTorque, steeringTorqueEps, vEgo, steerFaultTemporary,
               steerFaultPermanent, steeringPressed)]
   carControl: [(t, latActive, enabled)]
+  vbat    : [(t, volts)]                         the panda's measured vehicle supply (pandaStates[0].voltage)
   t0      : first logMonoTime of the segment
   bus     : [(t_event_ns, pos, N, src, addr)]       (M4B) every src-0 and src-128 frame with its position pos among ALL N
             frames of its `can` event: the panda queues RX frames and TX echoes in bus-completion order, so pos gives
             the bus order of openpilot's sends relative to the EPS's own frames inside a batch
 """
 import sys, os, glob, pickle
+from pathlib import Path
 sys.path.insert(0, os.environ.get("OPENPILOT_DIR", "."))     # checkout providing `cereal`
 from cereal import log
+import capnp
 import zstandard as zstd
 
 
 def events(seg):
-    data = zstd.ZstdDecompressor().stream_reader(open(os.path.join(seg, "rlog.zst"), "rb")).read()
+    path = Path(seg)
+    if path.is_dir(): path /= "rlog.zst"
+    with path.open("rb") as source, zstd.ZstdDecompressor().stream_reader(source) as stream:
+        data = stream.read()
     return log.Event.read_multiple_bytes(data)
 
 
+def known_events(seg):
+    for event in events(seg):
+        try:
+            kind = event.which()
+        except capnp.KjException:
+            # A fork or newer schema can add unrelated event types to the union.
+            continue
+        yield event, kind
+
+
 def extract(seg):
-    out = {"can0": [], "echo128": [], "sendcan0": [], "carState": [], "carControl": [], "t0": None, "bus": []}
-    for e in events(seg):
+    out = {"can0": [], "echo128": [], "sendcan0": [], "carState": [], "carControl": [], "vbat": [], "t0": None, "bus": []}
+    for e, w in known_events(seg):
         t = e.logMonoTime
         if out["t0"] is None: out["t0"] = t
-        w = e.which()
         if w == "can":
             c0 = [c for c in e.can if c.src == 0]; c128 = [c for c in e.can if c.src == 128]
             for k, c in enumerate(c0): out["can0"].append((t, k, len(c0), c.address, bytes(c.dat)))
@@ -49,13 +64,14 @@ def extract(seg):
         elif w == "carControl":
             cc = e.carControl
             out["carControl"].append((t, cc.latActive, cc.enabled))
+        elif w == "pandaStates" and len(e.pandaStates):
+            out["vbat"].append((t, e.pandaStates[0].voltage / 1000.0))
     return out
 
 
 def summary(seg):
     lat = n = 0; angs = []; e4 = []
-    for e in events(seg):
-        w = e.which()
+    for e, w in known_events(seg):
         if w == "carControl":
             n += 1; lat += e.carControl.latActive
         elif w == "carState":

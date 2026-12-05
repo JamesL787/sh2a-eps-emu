@@ -363,6 +363,7 @@ class MTU(Device):
     """§16 MTU-III. Register map Table 16.4-16.7; start registers MT01234STR (CST4,CST3,CST2..0), MT67STR (CST7,CST6),
     MT5STR (§16.2.13). Status flags are 'write 0 to clear after reading 1' (§16.2.7 note *)."""
     name = "mtu"
+    SYNC_CHANNELS = (2, 3, 4, 6)
     def __init__(self, m):
         super().__init__(m)
         A, B, C, D = 0, 1, 2, 3
@@ -407,9 +408,8 @@ class MTU(Device):
     # ---- synchronous carrier group (§16.2.14 MTSY/SYNC, CCLR=011 synchronous clearing; §16.2.10 MT6SYC;
     #      §16.3.8 complementary PWM; §16.2.29 MT4ADSRCR A/D start requests; §16.2.15 MTCSYSTR)
     # While MT0 runs with CCLR=110 (cleared by MT0GRD compare), every channel that is synchronously cleared by it
-    # (MT3/MT4 with CCLR=011 and SYNC3/4=1 together with SYNC0; MT6 with MT6SYC.CE0D=1) restarts at each MT0 clear:
-    # complementary-PWM MT3CNT from MT34DTD and MT4CNT from 0, counting up (Table 16.73, §16.3.8 (m)); normal-mode MT6
-    # from 0. Their counters are therefore pure functions of the time since the last MT0 clear.
+    # (MT2/MT3/MT4 with CCLR=011 and the corresponding SYNC bit set together with SYNC0; MT6 with MT6SYC.CE0D=1)
+    # restarts at each MT0 clear. Complementary-PWM MT3 starts from MT34DTD. The other counters start from zero.
     def _synced(self, i):
         if self._syc is None:
             self._syc = {j: self._synced_compute(j) for j in (0, 1, 2, 3, 4, 6, 7)}
@@ -417,6 +417,8 @@ class MTU(Device):
     def _synced_compute(self, i):
         c = self.ch[i]
         if not self.ch[0].running or ((self.ch[0].cr >> 5) & 7) != 6: return False
+        if i == 2:
+            return ((c.cr >> 5) & 3) == 3 and (self.sy01234 & 0x05) == 0x05
         if i in (3, 4):
             # CURRENT: the app's AD1 ISR (FUN_44DEA, 0x44E1C/0x44E24) writes MT3CR = MT4CR = 0 (CCLR=000) whenever a
             # compare register is < 0x3D and 0x60 otherwise; with real duties reaching the compare registers (buffer
@@ -470,17 +472,18 @@ class MTU(Device):
                 if off < P: ev.append((off, ("ad", name)))
             if self.ch[3].ien & 1 or self.ch[4].ien & 0x10:
                 raise StrictStop("complementary-PWM TGIA3/TCIV4 interrupts enabled: not modeled")
-        if self._synced(6) and not (self.ch[6].md & 0xF):
-            c6 = self.ch[6]; tl6 = c6.tick_len()
-            off = (c6.gr["A"]) * tl6 + tl6          # flag set on the count after MTCNT=MTGRA (§16.2.7)
-            if c6.ien & 0x80 and off < P: ev.append((off, ("ad", "TRGA6N")))
-            if c6.ien & 0x1F: raise StrictStop("MT6 TGI interrupts in synchronous mode not modeled")
+        for i in (2, 6):
+            c = self.ch[i]
+            if not self._synced(i) or c.md & 0xF: continue
+            off = (c.gr["A"] + 1) * c.tick_len()     # count after MTCNT=MTGRA (§16.2.7)
+            if c.ien & 0x80 and off < P: ev.append((off, ("ad", f"TRGA{i}N")))
+            if c.ien & 0x1F: raise StrictStop(f"MT{i} TGI interrupts in synchronous mode not modeled")
         return sorted(ev)
     def advance(self, now):
         for i, c in self.ch.items():
-            if i in (3, 4, 6) and self._synced(i): continue
+            if self._synced(i): continue
             c.advance(now)
-        if self.ch[0].running and any(self._synced(i) for i in (3, 4, 6)):
+        if self.ch[0].running and any(self._synced(i) for i in self.SYNC_CHANNELS):
             evs = self._carrier_events()
             if evs:
                 t = self.cg_last
@@ -506,8 +509,8 @@ class MTU(Device):
             for adc in self.m.adcs: adc.mtu_trigger(name)
     def next_event(self):
         now = self.m.now()
-        ts = [t for i, c in self.ch.items() if not (i in (3, 4, 6) and self._synced(i)) for t in [c.next_event(now)] if t is not None]
-        if self.ch[0].running and any(self._synced(i) for i in (3, 4, 6)):
+        ts = [t for i, c in self.ch.items() if not self._synced(i) for t in [c.next_event(now)] if t is not None]
+        if self.ch[0].running and any(self._synced(i) for i in self.SYNC_CHANNELS):
             evs = self._carrier_events()
             if evs:
                 n = self._next_carrier(max(now, self.cg_last), evs)
@@ -575,7 +578,7 @@ class MTU(Device):
             if f == "sr":
                 c._sr_read = c.sr; return c.sr
             if f == "cnt":
-                if ch in (3, 4, 6) and self._synced(ch): return self._cnt_synced(ch, self.m.now())
+                if self._synced(ch): return self._cnt_synced(ch, self.m.now())
                 return c.cnt
             if ch in (3, 4): self.buf_sync(self.m.now())
             return c.gr[f[2]]
@@ -589,7 +592,7 @@ class MTU(Device):
         f = self.map.get(a)
         if not f or f[1] != "cnt" or n != 2: return None
         ch, c = f[0], self.ch[f[0]]
-        if ch in (3, 4, 6) and self._synced(ch): return None
+        if self._synced(ch): return None
         if not c.running: return ("const", r, 0)
         if c.md & 0xF: return None
         P, clr = c.period()
@@ -1048,7 +1051,7 @@ class CANChannel(Device):
     CiRFCR, CiTFCR, CiTCR, CiECSR (§20.4.1). Mailboxes CiMBj (H'000-H'3FF), masks CiMKR0-9 (H'400-41F, 430/434),
     CiFIDCR0/1 (420/424), CiMKIVLR0/1 (438/428), CiMIER0/1 (43C/42C) are storage. After reset: sleep + reset (H'0500).
 
-    M4 reception (normal mailbox mode only, §20.7 / §20.8.1 / Table 20.17):
+    M4 reception (normal mailboxes, §20.7 / §20.8.1 / Table 20.17):
       * a frame is offered at its end-of-frame time (host inject_rx) in CAN operation mode (not sleep);
       * receive mailboxes: j<32 with RECREQ=1; j>=32 with TRMREQ=0, RECREQ=1; one-shot mailboxes receive once;
       * IDFM: standard-only / extended-only / mixed (mailbox IDE must equal the frame's); RTR must match;
@@ -1083,11 +1086,12 @@ class CANChannel(Device):
     def claims(self, a, n):
         return self.base <= a < self.base + 0x800
     # ---- helpers
-    def _m32(self, o):
+    def _m32(self, o, required=4):
         v = 0
         for k in range(4):
-            if (o + k) not in self.mem: raise StrictStop(f"CAN{self.i}: reception needs never-written byte {self.base + o + k:#x}")
-            v = (v << 8) | self.mem[o + k]
+            if k < required and (o + k) not in self.mem:
+                raise StrictStop(f"CAN{self.i}: reception needs never-written byte {self.base + o + k:#x}")
+            v = (v << 8) | self.mem.get(o + k, 0)
         return v
     def _bit32(self, o_lo, o_hi, j):
         return (self._m32(o_lo if j < 32 else o_hi) >> (j & 31)) & 1
@@ -1135,21 +1139,25 @@ class CANChannel(Device):
         key = (ident, ext)
         self.rx_log[key] += 1
         if self.mode != "operation" or self.slp: self.rx_dropped[key] += 1; return None
-        if self.ctlr & 1: raise StrictStop(f"CAN{self.i} FIFO mailbox mode reception not modeled")
+        fifo_mode = self.ctlr & 1
+        if fifo_mode and self.regs[0x548] & 1:
+            raise StrictStop(f"CAN{self.i} receive FIFO not modeled")
         idfm = (self.ctlr >> 1) & 3
         if idfm == 3: raise StrictStop(f"CAN{self.i} IDFM=11 (do not use)")
         if (idfm == 0 and ext) or (idfm == 1 and not ext): self.rx_unmatched[key] += 1; return None
         fid = (ident & 0x1FFFFFFF) if ext else ((ident & 0x7FF) << 18)
         base_mask = 0x1FFFFFFF if ext else 0x1FFC0000
-        for j in range(64):
+        # FIFO mode reserves MB56–63. Normal mailboxes still receive with RFCR.RFE cleared.
+        for j in range(56 if fifo_mode else 64):
             ctl = self.mctl[j]
             if j < 32:
                 if not (ctl & 0x40): continue
             elif (ctl & 0xC0) != 0x40: continue
             if j in self.oneshot_done: continue
-            mb = self._m32(16 * j)
+            mb = self._m32(16 * j, required=2)  # IDE, RTR and SID are all in the high halfword
             if idfm == 2 and ((mb >> 31) & 1) != int(ext): continue
             if ((mb >> 30) & 1) != int(rtr): continue
+            if ext: mb = self._m32(16 * j)
             cm = base_mask
             if not self._bit32(0x438, 0x428, j): cm &= self._m32(self._mkr_off(j))
             if (fid ^ mb) & cm: continue
@@ -1188,8 +1196,11 @@ class CANChannel(Device):
         return v
     def read(self, a, n):
         o = a - self.base
-        if o == 0x540: return self.ctlr
-        if o == 0x542: return self._str()
+        if 0x540 <= o <= 0x543:
+            value = self.ctlr if o < 0x542 else self._str()
+            if n == 1:
+                return (value >> (0 if o & 1 else 8)) & 0xFF
+            return value
         if o == 0x554 and n == 2: return self.tsr(self.m.now())
         if 0x500 <= o < 0x540:
             return int.from_bytes(self.mctl[o - 0x500:o - 0x500 + n], "big")
@@ -1205,6 +1216,12 @@ class CANChannel(Device):
         raise StrictStop(f"CAN{self.i} read {a:#x} size {n} not modeled")
     def write(self, a, n, v):
         o = a - self.base
+        # Byte accesses bypass the generic register splitter because CAN claims the whole channel range.
+        if n == 1 and o == 0x540:
+            v = ((v & 0xFF) << 8) | (self.ctlr & 0xFF)
+        elif n == 1 and o == 0x541:
+            v = (self.ctlr & 0xFF00) | (v & 0xFF)
+            o = 0x540
         if o == 0x540:
             canm, slpm = (v >> 8) & 3, (v >> 10) & 1
             self.ctlr = v & 0x3FFF & ~0x2020                 # RBOC/TSRC read as 0
@@ -1219,7 +1236,7 @@ class CANChannel(Device):
             if v & 0x20: self.ts_origin = self.m.now()       # TSRC: time stamp counter reset (§20.3.1)
             self.m.note(f"CAN{self.i} CTLR={v:#06x} -> mode {self.mode}{' (sleep)' if self.slp else ''}")
             return
-        if o == 0x542: return
+        if o in (0x542, 0x543): return
         if 0x500 <= o < 0x540:
             # §20.3.8: TRMREQ b7 / RECREQ b6 / ONESHOT b4 are R/W; TRMABT|MSGLOST b2 and SENTDATA|NEWDATA b0 are
             # write-0-to-clear (writing 1 has no effect); TRMACTIVE|INVALDATA b1 is read-only.
@@ -1312,14 +1329,13 @@ class Ports(Device):
             v |= lvl << bit
         return v
     def fast_spec(self, a, n, r):
-        """M4: PGR is constant until the SBI0 master's next frame-line event (PG01) or the next possible TIOC0A level
+        """M4: PGR is constant until the SBI0 master's next frame-line event or the next possible TIOC0A level
         change (PG10), or a write."""
         k, f = self.by_addr[a]
         if f != "r" or k != "G": return None
         now = self.m.now(); exp = []
-        if ("G", 1) in self.dynamic:
-            t = self.m.sbi[0]._master_next()
-            if t is not None: exp.append(t)
+        t = self.m.sbi[0]._master_next()
+        if t is not None: exp.append(t)
         mtu = self.m.mtu; c0 = mtu.ch[0]
         if c0.running and (self.dr["G"] >> 10) & 1 and self._pin_fn("G", 10) == 0x12:
             tl = c0.tick_len(); P = c0.gr["D"] + 1; g = c0.gr["A"]; last = mtu._last_clear(now)
@@ -1335,15 +1351,14 @@ class Ports(Device):
 
 # ------------------------------------------------------------------------------------------------ SBI (§18)
 PLACEHOLDERS["SBI_MASTER"] = (None, "SBI0 runs as SPI SLAVE (SB0CR0.MSTR=0); serial transfers are clocked by an external "
-                                    "master (unknown device/protocol). Optional placeholder master (Machine(spi_master=True)): "
-                                    "frames of 28 words (= DMA4 receive count H'38 / 2) every SPI_FRAME_PERIOD, one word "
-                                    "per SPI_WORD_TIME while the slave shift register holds data; MISO words replay the "
-                                    "28-word receive buffer H'FFF88880 captured in the live SRAM dump (one real frame). "
+                                    "master (unknown device/protocol). The placeholder clocks a frame every SPI_FRAME_PERIOD, "
+                                    "one word per SPI_WORD_TIME. The default frame has 28 words from the SRAM dump at H'FFF88880 "
+                                    "and signals ready on PG01. Boot profiles can supply their own frame and ready pin. "
                                     "With spi_master=False no slave transfer ever completes.")
 SPI_FRAME_PERIOD = 1e-3      # placeholder (s)
 SPI_WORD_TIME = 2e-6         # placeholder (s)
-SPI_LEAD = 50e-6             # placeholder (s): PG01 rise -> first clocked word
-SPI_TRAIL = 5e-6             # placeholder (s): last word -> PG01 fall
+SPI_LEAD = 50e-6             # placeholder (s): frame line rise -> first clocked word
+SPI_TRAIL = 5e-6             # placeholder (s): last word -> frame completion callback
 
 
 def live_spi_frame():
@@ -1353,6 +1368,15 @@ def live_spi_frame():
     else:
         d = open(os.path.expanduser(p), "rb").read()[0x8880:0x8880 + 56]
     return [int.from_bytes(d[k:k + 2], "big") for k in range(0, 56, 2)]
+
+
+def _spi_master_state(frame):
+    data = live_spi_frame() if frame is None else list(frame)
+    if not 1 <= len(data) <= 64:
+        raise ValueError("SBI0 peer frame must contain 1 to 64 words")
+    return {"data": data, "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
+            "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS),
+            "word": int(SPI_WORD_TIME * F_SYS), "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
 
 
 class SBI(Device):
@@ -1384,11 +1408,9 @@ class SBI(Device):
             self.shift = self.txbuf; self.txbuf = None; self.sptef = 1
             self.tx_words.append(self.shift)
             self.tx_cond = False                    # SPTEF 0 -> 1: a new transmit-buffer-empty request (§18.3.7 (2))
-    # ---- optional placeholder external master (slave-mode clocking) + its PG01 frame line
-    # Frame cycle (all times placeholders): PG01 rises at frame_start; words are clocked from frame_start+lead, one per
-    # `word` while the slave shift register holds data; after 28 words PG01 falls `trail` later; next frame one
-    # `period` after the previous start. The app's code fixes the PG01 polarity: init waits for PG01=1 (3 reads,
-    # 0x4D9BE) before arming SBI0/DMA4/DMA5; the DMA4-complete ISR (vector 106 -> 0x4DAB2) waits for PG01=0 (3 reads).
+    # ---- optional placeholder external master (slave-mode clocking) and frame line
+    # The line rises at frame_start, stays high through the lead-in and falls as the last word is clocked.
+    # The timing constants are placeholders. Clarity uses PG01 (high wait at 0x4D9BE, low wait at 0x4DAB2).
     master = None
     def _master_next(self):
         ms = self.master
@@ -1856,7 +1878,7 @@ class Machine:
         if cls is Machine and C_PERIPH: return super().__new__(CMachine)
         return super().__new__(cls)
     def _push_clock(self): pass
-    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False):
+    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False, *, sbi0_frame=None, sbi0_ready_bit=1):
         self.cpu = cpu
         self.regdb = load_regdb()
         self.names = names or {}
@@ -1881,10 +1903,8 @@ class Machine:
         self.adcs = [ADC(self, 0), ADC(self, 1)]
         self.motor = Motor(self); self.mtu.motor = self.motor; self.supply = Supply(self)
         if spi_master:
-            self.sbi[0].master = {"data": live_spi_frame(), "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
-                                  "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS), "word": int(SPI_WORD_TIME * F_SYS),
-                                  "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
-            self.ports.dynamic[("G", 1)] = self.sbi[0].pg01
+            self.sbi[0].master = _spi_master_state(sbi0_frame)
+            self.ports.dynamic[("G", sbi0_ready_bit)] = self.sbi[0].pg01
         self.can = [CANChannel(self, i) for i in range(6)]
         self.devices = [self.clock, self.intc, self.mtu, self.dmac, self.fcu, self.cmt, self.wdt] + self.sbi + self.adcs + self.can
         self.range_devs = [self.intc] + self.can          # devices that also own addresses absent from the register tables
@@ -2066,8 +2086,9 @@ for _fn, _args, _res in [
         ("pm_set_pycb", [_vp, PYCB], None), ("pm_port_def", [_vp, _u32, _u32, _u32, _int], None),
         ("pm_pin", [_vp, _int, _int, _int, _i64], None), ("pm_pin_input", [_vp, _int, _int, _i64], None),
         ("pm_set_wdt", [_vp, _int, _i64], None), ("pm_set_max", [_vp, _int, _i64], None),
+        ("pm_sci_reply", [_vp, _int, _P(_C.c_uint8), _int], _int),
         ("pm_master_setup", [_vp, _int, _i64, _i64, _i64, _i64, _i64], None),
-        ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
+        ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_wait", [_vp, _int, _int, _u32, _int], None), ("pm_port_latch", [_vp, _u32, _int], _u32), ("pm_motor_enaddr", [_vp, _u32], None), ("pm_tjb_adcsync", [_vp, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
         ("pm_sens_setup", [_vp, _P(_dbl), _P(_dbl), _int, _P(_dbl), _P(_dbl), _int], None),
         ("pm_sens_params", [_vp, _dbl, _dbl, _dbl, _dbl, _int, _dbl, _dbl, _dbl, _dbl, _int, _int], None),
         ("pm_sens_nres", [_vp], _u64), ("pm_sens_set_nres", [_vp, _u64], None),
@@ -2270,7 +2291,7 @@ class _CSupply:
 
 class CMachine(Machine):
     c_periph = True
-    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False):
+    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False, *, sbi0_frame=None, sbi0_ready_bit=1):
         self.cpu = cpu; self._p = cpu._p
         self.regdb = load_regdb()
         self.names = names or {}
@@ -2344,18 +2365,22 @@ class CMachine(Machine):
         self._push_clock()
         self._pycb = PYCB(self._pycb_fn); _L.pm_set_pycb(self._p, self._pycb)
         if spi_master:
-            ms = self.sbi[0].master = {"data": live_spi_frame(), "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
-                                       "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS),
-                                       "word": int(SPI_WORD_TIME * F_SYS), "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
+            ms = self.sbi[0].master = _spi_master_state(sbi0_frame)
             _L.pm_master_setup(self._p, 0, ms["period"], ms["word"], ms["lead"], ms["trail"], ms["frame_start"])
             self._push_master()
-            self.ports.dynamic[("G", 1)] = self.sbi[0].pg01
+            self.ports.dynamic[("G", sbi0_ready_bit)] = self.sbi[0].pg01
         self._sens = None
         cpu.set_periph(self)
         cpu.irq_stop(1)
         self.fast_enabled = False; self.fast_regs = {}; self._fast_ck = None
         self.max_sys = None
         self._push_wdt()
+
+    def set_sci_reply(self, channel, data):
+        """Replay one captured receive byte for each transmitted byte in a synchronous exchange."""
+        reply = (_C.c_uint8 * len(data)).from_buffer_copy(data)
+        if _L.pm_sci_reply(self._p, channel, reply, len(reply)) != 0:
+            raise ValueError("SCI replay requires a channel from 0 to 3 and a reply of 1 to 64 bytes")
 
     # ---- C plumbing
     def _c_call(self, fn, *args):
