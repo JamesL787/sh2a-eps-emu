@@ -13,6 +13,7 @@ SIGNALS = {   # opendbc mazda_2017.dbc; raw counts
             "STEER_ANGLE_RATE": lambda b: (b[2] << 8 | b[3]) - 32768,
             "status byte 6": lambda b: b[6]},
     0x240: {"STEER_TORQUE_SENSOR": lambda b: b[0] - 127,
+            "SUPPLY_CURRENT": lambda b: b[1],
             "SENSOR1": lambda b: b[4] - 128,
             "STEER_TORQUE_MOTOR": lambda b: (((b[5] & 0x7F) << 9 | b[6] << 1 | b[7] >> 7) ^ 0x8000) - 0x8000},
     0x086: {"STEER_ANGLE": lambda b: (b[0] << 8 | b[1]) - 16000},

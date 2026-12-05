@@ -154,10 +154,22 @@ def mazda_sensor_series(d, smooth=True):
             if raw < 0x7FFE:
                 angle.append((log_time, (raw - 16000) / 10))
         elif addr == 0x240 and data[0] < 0xFE:
-            torque.append((log_time, data[0] - 127))
+            # 0x240 byte 0 is (x * 10 + 0x7F00) >> 8 (0x23400): a floor, so a logged count c means x in
+            # [25.6 c, 25.6 (c + 1)). The middle of that interval is unbiased.
+            torque.append((log_time, data[0] - 127 + 0.5))
     if smooth:
         angle, torque = smooth_samples(angle), smooth_samples(torque)
     return tuple(sensors.Series(*zip(*sorted(samples))) if samples else None for samples in (angle, torque))
+
+
+def mazda_battery(d, tmap):
+    """callable(now) -> the panda's logged supply voltage (rlog_extract `vbat`), held at its starting value while
+    the firmware boots; None if the log has none."""
+    t0 = seg_t0(d)
+    samples = sorted(((t - t0) / 1e9, v) for t, v in d.get("vbat", ()) if v > 0)
+    if not samples: return None
+    series = sensors.Series(*zip(*samples))
+    return lambda now: series.at(max(tmap.start, tmap.log(now / F)))
 
 
 def smooth_samples(samples, reach=3):
@@ -392,7 +404,10 @@ def setup_mazda(a, stops):
             finally:
                 periph.MOTOR_ON = motor_on
         adc = (lambda now: (sens.ad0(3, now) >> 8, sens.ad0(5, now) >> 8)) if echo_torque else None
-        mazda_companion.install(b, scratch, sensors=sens, adc=adc, power=not a.no_power, motor=not a.no_motor)
+        battery = mazda_battery(d, a.tmap)
+        if battery is None and not a.no_power:
+            print("no logged supply voltage (re-extract with rlog_extract.py): the power stage uses the AD1DR16 constant", flush=True)
+        mazda_companion.install(b, scratch, sensors=sens, adc=adc, power=not a.no_power, motor=not a.no_motor, battery=battery)
     can = b.m.can[0]
     tx = []
     can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))

@@ -86,9 +86,13 @@ With the C backend the profile models the three things the firmware checks befor
   records what the firmware replies. `--no-companion` replays the snapshot frame instead.
 - **Power stage** (`mazda_power.py`). The bridge voltage on AD1DR16 follows the pre-charge pin, the two relay pins
   and the companion's relay enable, and PE0/PE4 follow the bridge voltage. The firmware's relay test, pre-charge
-  checks and gate test pass and it reaches RUN with the PWM pins on.
+  checks and gate test pass and it reaches RUN with the PWM pins on. Pre-charge charges to the full supply with a
+  98 ms time constant, which reproduces the bench snapshot (11.89 V at the firmware's 192 ms log point, settled at
+  13.86 V). The supply is the panda's logged voltage when the extract has it.
 - **Motor** (`mazda_power.MotorDrive`). The image drives MTU3/4 like the Honda targets, so the existing PMSM model
-  closes its current loop. Resistance, inductance and flux are still the Clarity placeholders.
+  closes its current loop. R = 0.076 ohm and L = 141 uH come from the image: its sensorless back-EMF observer
+  (`0x46348`) and its current-PI zero give the same L to 1 %. Flux (6.5 mWb) is fitted to `0x240` byte 1, the
+  firmware's own supply-current estimate, on two drives that agree.
 
 Two defaults are set for this target only: the sensor supply ADC (AD1DR17) reads 5 V instead of mid-scale, and SCI1,
 a clock-synchronous master, receives an idle line (the firmware used to wait at `0x376F8` until the watchdog fired).
@@ -123,7 +127,8 @@ clock. Incoming CAN frames come from recorded bus 0 and its transmit echoes, wit
 output pickle includes the emulated transmissions, CAN receive counts, and the sources of the modeled sensor inputs.
 
 The sensor model converts changes in logged `0x086` angle to the two excitation-dependent resolver ADC channels.
-Logged `0x240` driver torque drives complementary ADC channels and the companion's two ADC bytes. Both series are
+Logged `0x240` driver torque drives complementary ADC channels and the companion's two ADC bytes, at the firmware's
+own scale (`0x4E66 / 2**17` counts per ADC step) and at the middle of each logged count (byte 0 is a floor). Both series are
 de-jittered and smoothed first (`--raw-sensors` turns that off): the log has them at CAN resolution with host batch
 timestamps, which otherwise puts 12 degree electrical steps on the resolver. The angle is relative to the start of
 the replay window, so emulated `0x086` carries a constant offset.
@@ -141,14 +146,17 @@ and left LKAS within 30 ms of the real EPS:
 | `0x241` LKAS_EFFECTIVE | 1.000 | 1.2 to 1.7 (LSB 4) |
 | `0x241` LKAS_REQUEST echo | 0.998 to 0.999 | 1.9 to 3.9 |
 | `0x241` STEER_ANGLE_RATE | 0.989 to 0.999 | 4 to 8 |
-| `0x240` STEER_TORQUE_SENSOR | 0.997 to 0.999 | 0.6 |
+| `0x240` STEER_TORQUE_SENSOR | 0.998 to 0.999 | 0.4 to 0.5 |
+| `0x240` supply current (byte 1) | 0.981 to 0.998 | 0.01 to 0.17 (LSB 1/8 A) |
+| `0x240` SENSOR1 (measured Iq) | 0.994 to 0.998 | 0.1 to 0.3 |
 | `0x240` STEER_TORQUE_MOTOR | 0.989 to 0.999 | 14 to 25 |
-| `0x240` SENSOR1 | 0.92 to 0.98 | 0.8 |
 | `0x086` STEER_ANGLE | 1.000 | constant offset, see above |
 
-Known gaps: the hands-off flag (`0x241` byte 6 bit 3) came about 2 s late in the one drive that has it, the motor
-constants are placeholders, and the companion IC's own fault reactions are not modelled. A 60 s replay takes about
-90 s.
+Known gaps: the hands-off flag (`0x241` byte 6 bit 3) comes about 3 s late in the one drive that has it. The
+detector (`0x4A860`) band-passes the driver torque against 3..15 internal counts, finer than one logged count
+(25.6), and the 12 ms log aliases road vibration the EPS filters at full rate, so the log does not carry what it
+needs. The companion IC's own fault reactions are not modelled, nor are the relay and discharge time constants
+(neither moves PIG in a replay). A 60 s replay takes about 90 s.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).

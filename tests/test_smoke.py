@@ -201,7 +201,7 @@ def test_mazda_sensor_signals_and_sbi0_checksum():
         (1_000_000_000, 0, 1, 0x240, struct.pack(">B7x", 135)),
     ]}
     angle, torque = replay.mazda_sensor_series(data)
-    assert angle.at(0.5) == 0.5 and torque.at(0.5) == 4
+    assert angle.at(0.5) == 0.5 and torque.at(0.5) == 4.5     # 0x240 byte 0 floors: midpoint of the count
     assert replay.mazda_sensor_series({"can0": [(0, 0, 1, 0x202, bytes(8))]}) == (None, None)
 
     frame = list(range(0x1200, 0x120D))
@@ -213,7 +213,7 @@ def test_mazda_sensor_signals_and_sbi0_checksum():
     master = machine.sbi[0].master
     corrected = master["data"]
     assert corrected[:10] == frame[:10]
-    assert corrected[10:12] == [0x1280, 0x1280]
+    assert corrected[10:12] == [0x127F, 0x1280]                   # logged count 0 means +0.5 count (0x240 floors)
     assert corrected[-1] & 0xFF00 == frame[-1] & 0xFF00
     assert sum(corrected) & 0xFF == 0xFF
 
@@ -339,6 +339,20 @@ def test_mazda_power_stage_follows_the_switches():
     assert adc.value_fn(16, clock[0]) == int(round(stage.volts() * 65536 / 30))    # AD1DR16, 30 V full scale
     latch[mp.PORT_A] = 0; latch[mp.PORT_D] = 0
     assert settle() < 0.1 and machine.ports.dynamic[("E", 4)]() == 0
+
+
+def test_mazda_precharge_reproduces_the_snapshot():
+    # bench snapshot: 11.89 V at the pre-charge log point (192 ms after switch-on), settled at 13.86 V
+    import mazda_power as mp
+    clock = [0]
+    adc = SimpleNamespace(value_fn=None)
+    machine = SimpleNamespace(now=lambda: clock[0], adcs=[None, adc], ports=SimpleNamespace(dynamic={}))
+    stage = mp.PowerStage(machine, battery_v=lambda now: 13.86)
+    stage._latch = lambda addr: 0x08 if addr == mp.PORT_A else 0
+    clock[0] = int(0.192 * periph.F_SYS)
+    assert abs(stage.volts() - 11.89) < 0.02
+    clock[0] = int(2.0 * periph.F_SYS)
+    assert abs(stage.volts() - 13.86) < 0.01
 
 
 def test_mazda_capture_holes_are_bridged():

@@ -10,6 +10,7 @@ Output pickle dict:
   carState: [(t, steeringAngleDeg, steeringRateDeg, steeringTorque, steeringTorqueEps, vEgo, steerFaultTemporary,
               steerFaultPermanent, steeringPressed)]
   carControl: [(t, latActive, enabled)]
+  vbat    : [(t, volts)]                         the panda's measured vehicle supply (pandaStates[0].voltage)
   t0      : first logMonoTime of the segment
   bus     : [(t_event_ns, pos, N, src, addr)]       (M4B) every src-0 and src-128 frame with its position pos among ALL N
             frames of its `can` event: the panda queues RX frames and TX echoes in bus-completion order, so pos gives
@@ -42,7 +43,7 @@ def known_events(seg):
 
 
 def extract(seg):
-    out = {"can0": [], "echo128": [], "sendcan0": [], "carState": [], "carControl": [], "t0": None, "bus": []}
+    out = {"can0": [], "echo128": [], "sendcan0": [], "carState": [], "carControl": [], "vbat": [], "t0": None, "bus": []}
     for e, w in known_events(seg):
         t = e.logMonoTime
         if out["t0"] is None: out["t0"] = t
@@ -63,6 +64,8 @@ def extract(seg):
         elif w == "carControl":
             cc = e.carControl
             out["carControl"].append((t, cc.latActive, cc.enabled))
+        elif w == "pandaStates" and len(e.pandaStates):
+            out["vbat"].append((t, e.pandaStates[0].voltage / 1000.0))
     return out
 
 

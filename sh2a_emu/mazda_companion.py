@@ -97,12 +97,13 @@ def learn_answers(make_boot, seconds=1.0, chunk=0.02):
     return comp.learned
 
 
-def install(b, make_scratch, sensors=None, adc=None, power=True, motor=True):
+def install(b, make_scratch, sensors=None, adc=None, power=True, motor=True, battery=None):
     """Attach the companion, power-stage and motor models to a mazda-cx5 Boot (C backend).
     make_scratch() -> a fresh Boot of the same image, used once to learn the answers.
-    sensors: sensors.MazdaSensors or None; adc: callable(now) -> the companion's two ADC bytes."""
+    sensors: sensors.MazdaSensors or None; adc: callable(now) -> the companion's two ADC bytes;
+    battery: supply volts or callable(now) -> volts for the power stage (None: the live AD1DR16 constant)."""
     import mazda_power
-    b.power = mazda_power.PowerStage(b.m) if power else None
-    b.motor_drive = mazda_power.MotorDrive(b.m, b.cpu, sensors) if power and motor else None
+    b.power = mazda_power.PowerStage(b.m, battery) if power else None
+    b.motor_drive = mazda_power.MotorDrive(b.m, b.cpu, sensors, b.power) if power and motor else None
     b.companion = Companion(b.m, b.cpu, learn_answers(make_scratch), adc=adc, power=b.power, motor=b.motor_drive)
     return b.companion
