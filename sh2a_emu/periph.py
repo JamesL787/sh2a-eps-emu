@@ -1324,14 +1324,13 @@ class Ports(Device):
             v |= lvl << bit
         return v
     def fast_spec(self, a, n, r):
-        """M4: PGR is constant until the SBI0 master's next frame-line event (PG01) or the next possible TIOC0A level
+        """M4: PGR is constant until the SBI0 master's next frame-line event or the next possible TIOC0A level
         change (PG10), or a write."""
         k, f = self.by_addr[a]
         if f != "r" or k != "G": return None
         now = self.m.now(); exp = []
-        if ("G", 1) in self.dynamic:
-            t = self.m.sbi[0]._master_next()
-            if t is not None: exp.append(t)
+        t = self.m.sbi[0]._master_next()
+        if t is not None: exp.append(t)
         mtu = self.m.mtu; c0 = mtu.ch[0]
         if c0.running and (self.dr["G"] >> 10) & 1 and self._pin_fn("G", 10) == 0x12:
             tl = c0.tick_len(); P = c0.gr["D"] + 1; g = c0.gr["A"]; last = mtu._last_clear(now)
@@ -1347,15 +1346,14 @@ class Ports(Device):
 
 # ------------------------------------------------------------------------------------------------ SBI (§18)
 PLACEHOLDERS["SBI_MASTER"] = (None, "SBI0 runs as SPI SLAVE (SB0CR0.MSTR=0); serial transfers are clocked by an external "
-                                    "master (unknown device/protocol). Optional placeholder master (Machine(spi_master=True)): "
-                                    "frames of 28 words (= DMA4 receive count H'38 / 2) every SPI_FRAME_PERIOD, one word "
-                                    "per SPI_WORD_TIME while the slave shift register holds data; MISO words replay the "
-                                    "28-word receive buffer H'FFF88880 captured in the live SRAM dump (one real frame). "
+                                    "master (unknown device/protocol). The placeholder clocks a frame every SPI_FRAME_PERIOD, "
+                                    "one word per SPI_WORD_TIME. The default frame has 28 words from the SRAM dump at H'FFF88880 "
+                                    "and signals ready on PG01. Boot profiles can supply their own frame and ready pin. "
                                     "With spi_master=False no slave transfer ever completes.")
 SPI_FRAME_PERIOD = 1e-3      # placeholder (s)
 SPI_WORD_TIME = 2e-6         # placeholder (s)
-SPI_LEAD = 50e-6             # placeholder (s): PG01 rise -> first clocked word
-SPI_TRAIL = 5e-6             # placeholder (s): last word -> PG01 fall
+SPI_LEAD = 50e-6             # placeholder (s): frame line rise -> first clocked word
+SPI_TRAIL = 5e-6             # placeholder (s): last word -> frame completion callback
 
 
 def live_spi_frame():
@@ -1365,6 +1363,15 @@ def live_spi_frame():
     else:
         d = open(os.path.expanduser(p), "rb").read()[0x8880:0x8880 + 56]
     return [int.from_bytes(d[k:k + 2], "big") for k in range(0, 56, 2)]
+
+
+def _spi_master_state(frame):
+    data = live_spi_frame() if frame is None else list(frame)
+    if not 1 <= len(data) <= 64:
+        raise ValueError("SBI0 peer frame must contain 1 to 64 words")
+    return {"data": data, "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
+            "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS),
+            "word": int(SPI_WORD_TIME * F_SYS), "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
 
 
 class SBI(Device):
@@ -1396,11 +1403,9 @@ class SBI(Device):
             self.shift = self.txbuf; self.txbuf = None; self.sptef = 1
             self.tx_words.append(self.shift)
             self.tx_cond = False                    # SPTEF 0 -> 1: a new transmit-buffer-empty request (§18.3.7 (2))
-    # ---- optional placeholder external master (slave-mode clocking) + its PG01 frame line
-    # Frame cycle (all times placeholders): PG01 rises at frame_start; words are clocked from frame_start+lead, one per
-    # `word` while the slave shift register holds data; after 28 words PG01 falls `trail` later; next frame one
-    # `period` after the previous start. The app's code fixes the PG01 polarity: init waits for PG01=1 (3 reads,
-    # 0x4D9BE) before arming SBI0/DMA4/DMA5; the DMA4-complete ISR (vector 106 -> 0x4DAB2) waits for PG01=0 (3 reads).
+    # ---- optional placeholder external master (slave-mode clocking) and frame line
+    # The line rises at frame_start, stays high through the lead-in and falls as the last word is clocked.
+    # The timing constants are placeholders. Clarity uses PG01 (high wait at 0x4D9BE, low wait at 0x4DAB2).
     master = None
     def _master_next(self):
         ms = self.master
@@ -1868,7 +1873,7 @@ class Machine:
         if cls is Machine and C_PERIPH: return super().__new__(CMachine)
         return super().__new__(cls)
     def _push_clock(self): pass
-    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False):
+    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False, *, sbi0_frame=None, sbi0_ready_bit=1):
         self.cpu = cpu
         self.regdb = load_regdb()
         self.names = names or {}
@@ -1893,10 +1898,8 @@ class Machine:
         self.adcs = [ADC(self, 0), ADC(self, 1)]
         self.motor = Motor(self); self.mtu.motor = self.motor; self.supply = Supply(self)
         if spi_master:
-            self.sbi[0].master = {"data": live_spi_frame(), "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
-                                  "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS), "word": int(SPI_WORD_TIME * F_SYS),
-                                  "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
-            self.ports.dynamic[("G", 1)] = self.sbi[0].pg01
+            self.sbi[0].master = _spi_master_state(sbi0_frame)
+            self.ports.dynamic[("G", sbi0_ready_bit)] = self.sbi[0].pg01
         self.can = [CANChannel(self, i) for i in range(6)]
         self.devices = [self.clock, self.intc, self.mtu, self.dmac, self.fcu, self.cmt, self.wdt] + self.sbi + self.adcs + self.can
         self.range_devs = [self.intc] + self.can          # devices that also own addresses absent from the register tables
@@ -2282,7 +2285,7 @@ class _CSupply:
 
 class CMachine(Machine):
     c_periph = True
-    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False):
+    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False, *, sbi0_frame=None, sbi0_ready_bit=1):
         self.cpu = cpu; self._p = cpu._p
         self.regdb = load_regdb()
         self.names = names or {}
@@ -2356,12 +2359,10 @@ class CMachine(Machine):
         self._push_clock()
         self._pycb = PYCB(self._pycb_fn); _L.pm_set_pycb(self._p, self._pycb)
         if spi_master:
-            ms = self.sbi[0].master = {"data": live_spi_frame(), "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
-                                       "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS),
-                                       "word": int(SPI_WORD_TIME * F_SYS), "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
+            ms = self.sbi[0].master = _spi_master_state(sbi0_frame)
             _L.pm_master_setup(self._p, 0, ms["period"], ms["word"], ms["lead"], ms["trail"], ms["frame_start"])
             self._push_master()
-            self.ports.dynamic[("G", 1)] = self.sbi[0].pg01
+            self.ports.dynamic[("G", sbi0_ready_bit)] = self.sbi[0].pg01
         self._sens = None
         cpu.set_periph(self)
         cpu.irq_stop(1)

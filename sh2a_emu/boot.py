@@ -1,7 +1,7 @@
 """Boot an EPS image from the reset vector on the strict C core with the SH72A0 peripheral
 models in periph.py, servicing timers/interrupts in virtual time.
 
-Usage: python3 boot.py [--target mazda-cx5] [--img PATH] [--sram-init PATH] [--steps N] [--ms T]
+Usage: python3 boot.py [--target mazda-cx5] [--img PATH] [--sram-init PATH] [--no-spi-master] [--steps N] [--ms T]
 The run stops on: a strict stop (unmodeled register/behaviour), a stall (unchanged poll), a core fault, the step or
 virtual-time budget, or SLEEP into a non-CPU-sleep power mode.
 """
@@ -18,6 +18,8 @@ TARGETS = ("generic", "mazda-cx5")
 FLASH_SIZE = 0x80000
 RAM_BASE, RAM_SIZE = 0xFFF80000, 0x10000
 MAZDA_FLASH_SIZE, MAZDA_SRAM_DATA_SIZE = 0x60000, 0xC000
+MAZDA_SBI0_RX_OFFSET = 0xA826  # DMA4 destination relative to RAM_BASE
+MAZDA_SBI0_FRAME_WORDS = 13    # DMA4 transfers 0x1A bytes in 16-bit units
 
 
 def load_names():
@@ -31,12 +33,13 @@ def load_names():
 
 
 class Boot:
-    def __init__(self, img_path=None, stops=(), watch=(), spi_master=False, *, target="generic", sram_path=None):
+    def __init__(self, img_path=None, stops=(), watch=(), spi_master=None, *, target="generic", sram_path=None):
         if target not in TARGETS:
             raise ValueError(f"unknown boot target: {target}")
+        mazda = target == "mazda-cx5"
         img_path = img_path or paths.env_path("SH2A_IMAGE", "your flash image (<= 0x80000 bytes)")
         img = Path(img_path).expanduser().read_bytes()
-        if target == "mazda-cx5":
+        if mazda:
             if len(img) != MAZDA_FLASH_SIZE:
                 raise ValueError(f"Mazda CX-5 flash dump must be 384 KiB, got {len(img)} bytes")
             pc, sp = struct.unpack_from(">II", img)
@@ -51,7 +54,7 @@ class Boot:
         ram = b""
         if sram_path is not None:
             ram = Path(sram_path).expanduser().read_bytes()
-            if target == "mazda-cx5":
+            if mazda:
                 if len(ram) not in (MAZDA_SRAM_DATA_SIZE, RAM_SIZE):
                     raise ValueError(f"Mazda CX-5 SRAM dump must be 48 or 64 KiB, got {len(ram)} bytes")
                 # The captured bytes above the reset stack are a repeated word.
@@ -59,10 +62,19 @@ class Boot:
             elif len(ram) != RAM_SIZE:
                 raise ValueError(f"SRAM dump must be 64 KiB, got {len(ram)} bytes")
 
+        if spi_master is None:
+            spi_master = mazda
+        frame = None
+        if mazda and spi_master:
+            size = MAZDA_SBI0_FRAME_WORDS
+            # Keep a copy for the peer. Firmware initialization clears the receive buffer in CPU RAM.
+            frame = struct.unpack_from(f">{size}H", ram, MAZDA_SBI0_RX_OFFSET) if ram else (0,) * size
+
         c = self.cpu = sh2a.CPU(flat=False, exceptions=True)
         c.add_region(0, self.img, readonly=True)
         self.ram = c.add_region(RAM_BASE, ram, size=RAM_SIZE)
-        self.m = periph.Machine(c, load_names(), spi_master=spi_master)
+        self.m = periph.Machine(c, load_names(), spi_master=spi_master,
+                               sbi0_frame=frame, sbi0_ready_bit=2 if mazda else 1)
         c.s.pc, c.s.r[15] = struct.unpack_from(">II", self.img)         # §6.2 reset: PC = @H'0, SP = @H'4
         c.s.sr = 0xF0; c.s.vbr = 0                                      # Table 2.2: SR.I = 1111, VBR = 0
         self.stops = sorted(set(stops))                                 # PCs to count (hit counter + timestamps)
@@ -194,7 +206,8 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=50_000_000)
     ap.add_argument("--ms", type=float, default=None)
     ap.add_argument("--regs", action="store_true", help="list peripheral registers touched")
-    ap.add_argument("--spi-master", action="store_true", help="enable the placeholder external SPI master on SBI0")
+    ap.add_argument("--spi-master", action=argparse.BooleanOptionalAction,
+                    help="enable the placeholder external SPI master on SBI0 (default for mazda-cx5)")
     ap.add_argument("--eeprom", help="real EEPROM data-MAT dump (32 KiB, H'80100000-H'80107FFF)")
     ap.add_argument("--eeprom-ff", action="store_true", help="EXPERIMENTAL: erased EEPROM bytes read as H'FF instead of a strict stop")
     a = ap.parse_args()

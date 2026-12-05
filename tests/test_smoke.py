@@ -31,7 +31,11 @@ def test_mazda_cx5_boot_with_sram():
     rom = bytearray(b"\xff" * 0x60000)
     struct.pack_into(">II", rom, 0, 8, 0xFFF8C000)
     rom[8:20] = bytes.fromhex("D101 6012 0009 0009 FFF80000")
-    sram = bytes.fromhex("12345678") + bytes(0xC000 - 4)
+    sram = bytearray(bytes.fromhex("12345678") + bytes(0xC000 - 4))
+    frame = list(range(0x1100, 0x110D))
+    generic_frame = list(range(0x1400, 0x141C))
+    struct.pack_into(">13H", sram, 0xA826, *frame)
+    struct.pack_into(">28H", sram, 0x8880, *generic_frame)
     with TemporaryDirectory() as directory:
         flash_path = Path(directory) / "flash.bin"
         sram_path = Path(directory) / "sram.bin"
@@ -44,12 +48,50 @@ def test_mazda_cx5_boot_with_sram():
             assert b.cpu.read(0xFFF8C000, 1) == 0
             assert b.run(max_steps=2) == "step budget reached"
             assert b.cpu.s.r[0] == 0x12345678
+            assert b.m.sbi[0].master["data"] == frame
+            assert ("G", 2) in b.m.ports.dynamic and ("G", 1) not in b.m.ports.dynamic
 
         cold = boot.Boot(flash_path, target="mazda-cx5")
         assert cold.cpu.read(0xFFF80000, 4) == 0
+        assert cold.m.sbi[0].master["data"] == [0] * 13
+        unclocked = boot.Boot(flash_path, target="mazda-cx5", spi_master=False, sram_path=sram_path)
+        assert unclocked.m.sbi[0].master is None
+        assert unclocked.cpu.read(0xFFF8A826, 2) == frame[0]
         generic = boot.Boot(flash_path, sram_path=sram_path)
         assert len(generic.img) == 0x80000 and generic.cpu.read(0x60000, 1) == 0xFF
         assert generic.cpu.read(0xFFF8C000, 1) == 0x5A
+        assert generic.m.sbi[0].master is None
+        with patch.dict(os.environ, {"SH2A_SRAM_DUMP": str(sram_path)}):
+            generic = boot.Boot(flash_path, spi_master=True)
+        assert generic.m.sbi[0].master["data"] == generic_frame
+        assert ("G", 1) in generic.m.ports.dynamic and ("G", 2) not in generic.m.ports.dynamic
+
+
+def test_sbi0_frame_clocking_and_pg02():
+    frame = list(range(0x1200, 0x120D))
+    for c_periph in (False, True):
+        with patch.object(periph, "C_PERIPH", c_periph), patch.object(periph, "FAST_READS", False):
+            cpu = sh2a.CPU()
+            machine = periph.Machine(cpu, spi_master=True, sbi0_frame=frame, sbi0_ready_bit=2)
+        pgr, control, status, data = 0xFF46400C, 0xFF620000, 0xFF620003, 0xFF620004
+        assert cpu.write(control, 1, 0x40) == 0  # enable SBI0 as a slave
+        machine.sync()
+        assert cpu.read(pgr, 2) & 4
+        assert not cpu.read(status, 1) & 0x80
+
+        master = machine.sbi[0].master
+        for i, expected in enumerate(frame):
+            ticks = master["lead"] + i * master["word"]
+            cpu.s.cycles = machine.clock.sys_to_cycles(ticks)
+            machine.sync()
+            assert cpu.read(status, 1) & 0x80
+            assert cpu.read(data, 2) == expected
+            assert bool(cpu.read(pgr, 2) & 4) == (i < len(frame) - 1)
+
+        cpu.s.cycles = machine.clock.sys_to_cycles(master["period"])
+        machine.sync()
+        assert cpu.read(pgr, 2) & 4
+        assert not cpu.read(status, 1) & 0x80
 
 
 def test_mazda_cx5_rejects_invalid_inputs():

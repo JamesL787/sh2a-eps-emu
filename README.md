@@ -68,18 +68,27 @@ table. Environment reference: `sh2a_emu/paths.py`, `examples/env.sh.example`.
 
 ```bash
 python3 sh2a_emu/boot.py --target mazda-cx5 --img /path/to/cx5_flash.bin \
-    --sram-init /path/to/cx5_sram.bin --ms 100
+    --sram-init /path/to/cx5_sram.bin --ms 300
 ```
 
 Use a complete 384 KiB flash dump. The profile maps it at address zero and starts from the image's reset vectors.
 For a cold boot, omit `--sram-init`. With a 48 or 64 KiB SRAM dump, the runner seeds the first 48 KiB at `0xFFF80000`
 before executing the reset vector. The supplied 64 KiB capture had a repeated word in its final 16 KiB, so the runner
-leaves that window zero-filled. `SH2A_SRAM_DUMP` is the separate input for the optional SPI stand-in.
+leaves that window zero-filled.
 
-With one 2025 CX-5 flash/SRAM pair and the default 80 MHz system clock, the C peripheral backend reached the 100 ms
-budget and serviced interrupts on both cold and SRAM-seeded boots. A longer run stopped at the modeled watchdog
-underflow at 162.645 ms. The Python peripheral backend reached timer startup and stopped at an unmodeled AD1 interrupt
-conversion. Mazda CAN replay and steering assist are unvalidated.
+The Mazda profile uses the SBI0 master stand-in to signal frame readiness on PG02 and clock the 13 words requested by
+DMA4. It replays the words from `0xFFF8A826` in the `--sram-init` snapshot, or 13 zero-valued words for a cold boot. The
+frame timing uses the generic stand-in's placeholders. `SH2A_SRAM_DUMP` supplies the generic profile's SPI frame.
+
+With one 2025 CX-5 flash/SRAM pair and the default 80 MHz system clock, the C backend completed the startup SBI0 transfer
+and refreshed the watchdog again at 32.407 ms. The captured words reached the DMA buffer intact and the firmware
+rejected their checksum. Cold and SRAM-seeded runs both reached SCI1 and stopped at the modeled watchdog underflow at
+163.479 ms. Use `--no-spi-master` to reproduce the earlier PG02 wait and 162.645 ms underflow with this image.
+
+The SCI1 routine at `0x37680` performs a 37-byte clock-synchronous exchange. In both runs it wrote `0x00` as the first
+byte and waited at `0x376F8`–`0x376FC` for `SC1SR.RDRF` before reading `SC1RB`. The snapshot's 37-byte SCI1 receive buffer
+at `0xFFF8A8C9` contained only `0xFF`. The SCI1 peer and its timing remain unknown. The Python peripheral backend stops
+earlier at an unmodeled AD1 interrupt conversion. Mazda CAN replay and steering assist remain unvalidated.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).
