@@ -196,7 +196,9 @@ class MazdaSensors:
         if channel not in (4, 5):
             return None
         angle = self.angle.at(self.log_time(now)) - self.angle_start
-        theta = math.radians(180 - self.ke * angle)
+        # Sign fitted with the excitation half taken at each conversion's own end (boot.py enables that for this
+        # target): logged and emulated 0x086 angle, 0x241 rate and 0x240 motor torque then move the same way.
+        theta = math.radians(180 + self.ke * angle)
         signal = math.sin(theta) if channel == 4 else math.cos(theta)
         excitation = 1 if self.machine.mtu.tioc0a() else -1
         return round(0x8000 + excitation * self.RESOLVER_AMPLITUDE * signal)

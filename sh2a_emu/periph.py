@@ -2088,7 +2088,7 @@ for _fn, _args, _res in [
         ("pm_set_wdt", [_vp, _int, _i64], None), ("pm_set_max", [_vp, _int, _i64], None),
         ("pm_sci_reply", [_vp, _int, _P(_C.c_uint8), _int], _int),
         ("pm_master_setup", [_vp, _int, _i64, _i64, _i64, _i64, _i64], None),
-        ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
+        ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_wait", [_vp, _int, _int, _u32, _int], None), ("pm_port_latch", [_vp, _u32, _int], _u32), ("pm_motor_enaddr", [_vp, _u32], None), ("pm_tjb_adcsync", [_vp, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
         ("pm_sens_setup", [_vp, _P(_dbl), _P(_dbl), _int, _P(_dbl), _P(_dbl), _int], None),
         ("pm_sens_params", [_vp, _dbl, _dbl, _dbl, _dbl, _int, _dbl, _dbl, _dbl, _dbl, _int, _int], None),
         ("pm_sens_nres", [_vp], _u64), ("pm_sens_set_nres", [_vp, _u64], None),

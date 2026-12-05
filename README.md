@@ -76,19 +76,29 @@ For a cold boot, omit `--sram-init`. With a 48 or 64 KiB SRAM dump, the runner s
 before executing the reset vector. The supplied 64 KiB capture had a repeated word in its final 16 KiB, so the runner
 leaves that window zero-filled.
 
-The Mazda profile uses the SBI0 master stand-in to signal frame readiness on PG02 and clock the 13 words requested by
-DMA4. It replays the words from `0xFFF8A826` in the `--sram-init` snapshot, or 13 zero-valued words for a cold boot. The
-frame timing uses the generic stand-in's placeholders. `SH2A_SRAM_DUMP` supplies the generic profile's SPI frame.
+With the C backend the profile models the three things the firmware checks before it will run:
 
-With one 2025 CX-5 flash/SRAM pair and the default 80 MHz system clock, the C backend completed the startup SBI0 transfer
-and refreshed the watchdog again at 32.407 ms. The captured words reached the DMA buffer intact and the firmware
-rejected their checksum. Cold and SRAM-seeded runs both reached SCI1 and stopped at the modeled watchdog underflow at
-163.479 ms. Use `--no-spi-master` to reproduce the earlier PG02 wait and 162.645 ms underflow with this image.
+- **Companion IC** (`mazda_companion.py`). SBI0 carries a question/answer watchdog, 13 words per 4 ms pass. The
+  companion raises PG02 when idle, the MCU arms SBI0 and pulls PG01 low, the companion clocks the frame and keeps
+  PG02 low until PG01 is released. The model serves sync, the question sequence, the expected answer, status and
+  checksum, and echoes the relay and gate-driver enable requests in its flags byte. It does not compute the
+  answers (a signature of the MCU's instruction self-tests): a scratch boot asks each of the 15 questions once and
+  records what the firmware replies. `--no-companion` replays the snapshot frame instead.
+- **Power stage** (`mazda_power.py`). The bridge voltage on AD1DR16 follows the pre-charge pin, the two relay pins
+  and the companion's relay enable, and PE0/PE4 follow the bridge voltage. The firmware's relay test, pre-charge
+  checks and gate test pass and it reaches RUN with the PWM pins on.
+- **Motor** (`mazda_power.MotorDrive`). The image drives MTU3/4 like the Honda targets, so the existing PMSM model
+  closes its current loop. Resistance, inductance and flux are still the Clarity placeholders.
 
-The SCI1 routine at `0x37680` performs a 37-byte clock-synchronous exchange. In both runs it wrote `0x00` as the first
-byte and waited at `0x376F8`–`0x376FC` for `SC1SR.RBFF` before reading `SC1RB`. The snapshot's 37-byte SCI1 receive buffer
-at `0xFFF8A8C9` contained only `0xFF`. The SCI1 peer and its timing remain unknown. The Python peripheral backend stops
-earlier at an unmodeled AD1 interrupt conversion.
+Two defaults are set for this target only: the sensor supply ADC (AD1DR17) reads 5 V instead of mid-scale, and SCI1,
+a clock-synchronous master, receives an idle line (the firmware used to wait at `0x376F8` until the watchdog fired).
+The resolver interrupt conversion is sampled at its own conversion end (`pm_tjb_adcsync`); without that about one
+sample in twenty lands on the wrong excitation half.
+
+The data flash holds the vehicle configuration word that selects the LKAS variant. Without `--eeprom` the firmware
+runs with LKAS disabled. A dump from another unit of the same model works.
+
+The Python peripheral backend stops earlier at an unmodeled AD1 interrupt conversion.
 
 ### 2025 Mazda CX-5 CAN replay
 
@@ -99,8 +109,13 @@ and SRAM dumps.
 export OPENPILOT_DIR=/path/to/openpilot
 "$OPENPILOT_DIR/.venv/bin/python" sh2a_emu/rlog_extract.py /path/to/rlog.zst cx5.pkl
 python3 sh2a_emu/replay.py cx5.pkl --target mazda-cx5 --img /path/to/cx5_flash.bin \
-    --sram-init /path/to/cx5_sram.bin --start 10 --dur 30 --out out/cx5-replay.pkl
+    --sram-init /path/to/cx5_sram.bin --eeprom /path/to/cx5_dataflash.bin \
+    --start 0 --dur 60 --out out/cx5-replay.pkl
+python3 sh2a_emu/mazda_compare.py cx5.pkl out/cx5-replay.pkl --from 2
 ```
+
+Start at the beginning of a drive. The firmware only lets LKAS in after it has seen a zero torque request for 60
+passes following its own boot, so a replay that starts while the camera is already steering stays blocked.
 
 Replay uses the C peripheral backend. The SCI1 stand-in repeats the 37 bytes from the snapshot using the emulated SCI
 clock. Incoming CAN frames come from recorded bus 0 and its transmit echoes, with the EPS outputs `0x086`,
@@ -108,13 +123,32 @@ clock. Incoming CAN frames come from recorded bus 0 and its transmit echoes, wit
 output pickle includes the emulated transmissions, CAN receive counts, and the sources of the modeled sensor inputs.
 
 The sensor model converts changes in logged `0x086` angle to the two excitation-dependent resolver ADC channels.
-Logged `0x240` driver torque drives complementary ADC channels and supplies the matching SBI0 torque bytes. The
-angle is relative to the start of the replay window. The SBI0 replay recomputes the last byte so the firmware's
-13-word checksum passes. Use `--no-sensors --no-spi-cksum-fix` to reproduce the raw snapshot replay.
+Logged `0x240` driver torque drives complementary ADC channels and the companion's two ADC bytes. Both series are
+de-jittered and smoothed first (`--raw-sensors` turns that off): the log has them at CAN resolution with host batch
+timestamps, which otherwise puts 12 degree electrical steps on the resolver. The angle is relative to the start of
+the replay window, so emulated `0x086` carries a constant offset.
 
-The saved logs validate the input model through the firmware's internal angle and driver torque calculations. The
-captured SBI0 sequence and self-test data still trigger companion diagnostics. In the tested replays the firmware
-published fallback CAN values for angle, angle rate, and torque, and kept steering assist inhibited.
+Captures have holes: the panda records nothing for about a second while openpilot takes over. The replay bridges a
+hole by continuing each periodic ID at its own period, advancing counter and checksum on `0x242` and `0x243`
+(`--no-gap-fill` turns that off). Without it the firmware reports a camera timeout the real EPS did not have.
+
+`mazda_compare.py` pairs each emulated `0x086`, `0x240` and `0x241` frame with the logged one. On the first minute
+of three CX-5 drives, with one flash image and another unit's data flash, the firmware latched no fault and entered
+and left LKAS within 30 ms of the real EPS:
+
+| signal | correlation | mean abs error (raw counts) |
+|---|---|---|
+| `0x241` LKAS_EFFECTIVE | 1.000 | 1.2 to 1.7 (LSB 4) |
+| `0x241` LKAS_REQUEST echo | 0.998 to 0.999 | 1.9 to 3.9 |
+| `0x241` STEER_ANGLE_RATE | 0.989 to 0.999 | 4 to 8 |
+| `0x240` STEER_TORQUE_SENSOR | 0.997 to 0.999 | 0.6 |
+| `0x240` STEER_TORQUE_MOTOR | 0.989 to 0.999 | 14 to 25 |
+| `0x240` SENSOR1 | 0.92 to 0.98 | 0.8 |
+| `0x086` STEER_ANGLE | 1.000 | constant offset, see above |
+
+Known gaps: the hands-off flag (`0x241` byte 6 bit 3) came about 2 s late in the one drive that has it, the motor
+constants are placeholders, and the companion IC's own fault reactions are not modelled. A 60 s replay takes about
+90 s.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).
