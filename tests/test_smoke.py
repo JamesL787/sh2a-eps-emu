@@ -224,7 +224,7 @@ def test_mazda_sensor_signals_and_sbi0_checksum():
     assert sum(corrected) & 0xFF == 0xFF
     with patch.object(machine.mtu, "tioc0a", return_value=1):
         sample = machine.adcs[1].value_fn(4, now)
-        assert sample > 0x8000
+        assert sample < 0x8000                                     # +1 deg at ke = 90: electrical 270 deg
         assert machine.adcs[1].value_fn(5, now) == 0x8000
     with patch.object(machine.mtu, "tioc0a", return_value=0):
         assert machine.adcs[1].value_fn(4, now) == 0x10000 - sample
@@ -276,6 +276,109 @@ def test_missing_files_give_clear_errors():
 def test_layout_table_covers_requested_cars():
     fams = {v[0] for v in family.CARS.values()}
     assert fams == {"civic", "crv", "thr"} and family.KEY_OFF["thr"] == 0x6800
+
+
+def test_mazda_companion_frames():
+    import mazda_companion as mc
+    tx = bytearray(13)
+    ms = {"data": [0] * 13, "frame_rx": 13}
+    machine = SimpleNamespace(sbi=[SimpleNamespace(master=ms)], _push_master=lambda: None, _p=None, now=lambda: 0)
+    cpu = SimpleNamespace(read=lambda a, n: tx[a - mc.TX_FRAME])
+    answers = {q: bytes([q, 1, 2, 3]) for q in range(mc.QUESTIONS)}
+    comp = mc.Companion(machine, cpu, answers)
+    seen = []
+    for k in range(40):
+        f = list(ms["data"]); seen.append(f)
+        assert sum(f) & 0xFF == 0xFF                                # 0x5CC2C: byte sum of the frame
+        q = f[7] >> 4
+        assert bytes(f[3:7]) == answers[q] and f[2] == 0
+        if k: assert q == (seen[-2][7] >> 4) + 1 or (q == 0 and seen[-2][7] >> 4 == mc.QUESTIONS - 1)
+        tx[3] = q << 4; tx[4:8] = bytes([0xA0 + q, 0, 0, 0]); tx[12] = 0; tx[12] = (~sum(tx[:12])) & 0xFF
+        comp.on_frame(ms)
+    assert [f[7] & 0xF for f in seen[:5]] == [0xF] * 4 + [0]         # sync nibble, then questions
+    assert comp.learned[5] == bytes([0xA5, 0, 0, 0])
+    held = list(ms["data"]); ms["frame_rx"] = 5; comp.on_frame(ms)   # a frame the MCU did not clock in is offered again
+    assert ms["data"] == held
+
+
+def test_mazda_companion_echoes_power_requests():
+    import mazda_companion as mc
+    tx = bytearray(13)
+    ms = {"data": [0] * 13, "frame_rx": 13}
+    machine = SimpleNamespace(sbi=[SimpleNamespace(master=ms)], _push_master=lambda: None, _p=None, now=lambda: 0)
+    power = SimpleNamespace(partner_relay=False)
+    comp = mc.Companion(machine, SimpleNamespace(read=lambda a, n: tx[a - mc.TX_FRAME]), {}, power=power)
+    for request, flags, relay in ((0x07, 0x3F, False), (0x0F, 0x7F, True), (0x1F, 0xFF, True), (0x07, 0x3F, False)):
+        tx[2] = request; tx[12] = 0; tx[12] = (~sum(tx[:12])) & 0xFF
+        comp.on_frame(ms)
+        assert ms["data"][0] == flags and power.partner_relay is relay
+    tx[2] = 0x1F                                                    # bad checksum: the request is ignored
+    comp.on_frame(ms)
+    assert ms["data"][0] == 0x3F and power.partner_relay is False
+
+
+def test_mazda_power_stage_follows_the_switches():
+    import mazda_power as mp
+    clock = [0]
+    adc = SimpleNamespace(value_fn=lambda ch, now: 0x1230 if ch == 4 else None)
+    machine = SimpleNamespace(now=lambda: clock[0], adcs=[None, adc], ports=SimpleNamespace(dynamic={}))
+    latch = {mp.PORT_A: 0, mp.PORT_D: 0, mp.PORT_G: 0}
+    stage = mp.PowerStage(machine, battery_v=14.0)
+    stage._latch = lambda addr: latch[addr]
+    def settle(seconds=0.5):
+        clock[0] += int(seconds * periph.F_SYS); return stage.volts()
+    assert adc.value_fn(4, 0) == 0x1230 and adc.value_fn(7, 0) is None      # other channels keep their source
+    latch[mp.PORT_D] = 0x80; latch[mp.PORT_G] = 0x1000
+    assert settle() < 0.1                                                    # relay test step 1: port pins only
+    latch[mp.PORT_D] = 0; latch[mp.PORT_G] = 0; stage.partner_relay = True
+    assert settle() < 0.1                                                    # step 2: companion request only
+    stage.partner_relay = False; latch[mp.PORT_A] = 0x08
+    assert 4.0 < settle() < 14.0 and machine.ports.dynamic[("E", 0)]() == 1  # pre-charge: above both thresholds
+    latch[mp.PORT_D] = 0x80; latch[mp.PORT_G] = 0x1000; stage.partner_relay = True
+    assert abs(settle() - 14.0) < 0.01
+    assert adc.value_fn(16, clock[0]) == int(round(stage.volts() * 65536 / 30))    # AD1DR16, 30 V full scale
+    latch[mp.PORT_A] = 0; latch[mp.PORT_D] = 0
+    assert settle() < 0.1 and machine.ports.dynamic[("E", 4)]() == 0
+
+
+def test_mazda_capture_holes_are_bridged():
+    import replay
+    F = replay.F
+    def cam(t, count):
+        return (int(t * F), 0x243, False, False, bytes([count << 4 | 8, 0, 8, 0x20, 2, 0, 0, (0xC7 - count) & 0xFF]), "can0")
+    frames = []
+    for k in range(300):
+        t = k * 0.01
+        if 1.0 <= t < 2.0: continue                                           # nothing at all for a second
+        frames.append((int(t * F), 0x202, False, False, bytes([k & 0xFF] * 8), "can0"))
+        if k % 5 == 0: frames.append(cam(t, (k // 5) & 0xF))
+    frames.sort(key=lambda f: f[0])
+    out, holes = replay.fill_capture_gaps(frames, advance={0x243: replay.mazda_next_counted})
+    assert len(holes) == 1 and holes[0][2] > 100
+    added = [f for f in out if f[5] == "gapfill"]
+    assert all(1.0 * F <= f[0] < 2.0 * F for f in added)
+    assert {f[4] for f in added if f[1] == 0x202} == {bytes([99] * 8)}        # other IDs repeat their last data
+    last = cam(0.95, 19 & 0xF)
+    for f in sorted((f for f in added if f[1] == 0x243), key=lambda f: f[0]):
+        assert f[4][0] >> 4 == ((last[4][0] >> 4) + 1) & 0xF                  # counter moves
+        assert sum(f[4][1:7]) == sum(last[4][1:7])
+        assert (f[4][7] + (f[4][0] >> 4)) & 0xFF == (last[4][7] + (last[4][0] >> 4)) & 0xFF   # checksum follows it
+        last = f
+    assert replay.fill_capture_gaps(out)[1] == []
+
+
+def test_mazda_sensor_smoothing_keeps_the_signal():
+    import math, random, replay
+    rng = random.Random(1)
+    true = lambda t: 30.0 * math.sin(2 * math.pi * 0.5 * t)
+    samples = [(0.012 * k + rng.uniform(-0.004, 0.004), round(true(0.012 * k), 1)) for k in range(500) if not 200 <= k < 260]
+    out = replay.smooth_samples(samples)
+    assert len(out) == len(samples) and all(b[0] > a[0] for a, b in zip(out, out[1:]))
+    def roughness(rows):                                          # typical rate change between neighbouring samples
+        rates = [(b[1] - a[1]) / (b[0] - a[0]) for a, b in zip(rows, rows[1:]) if b[0] - a[0] < 0.03]
+        return sorted(abs(b - a) for a, b in zip(rates, rates[1:]))[len(rates) // 2]
+    assert roughness(out) < roughness(sorted(samples)) / 5
+    assert max(abs(v - true(t)) for t, v in out) < 0.15           # no lag, the hole is not smoothed across
 
 
 if __name__ == "__main__":

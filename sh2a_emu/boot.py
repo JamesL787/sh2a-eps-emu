@@ -22,6 +22,7 @@ MAZDA_SBI0_RX_OFFSET = 0xA826  # DMA4 destination relative to RAM_BASE
 MAZDA_SBI0_FRAME_WORDS = 13    # DMA4 transfers 0x1A bytes in 16-bit units
 MAZDA_SCI1_RX_OFFSET = 0xA8C9
 MAZDA_SCI1_REPLY_BYTES = 37
+MAZDA_SENSOR_SUPPLY_RAW = round(5.0 / 6.1 * 65536)
 
 
 def load_names():
@@ -80,9 +81,21 @@ class Boot:
         self.ram = c.add_region(RAM_BASE, ram, size=RAM_SIZE)
         self.m = periph.Machine(c, load_names(), spi_master=spi_master,
                                sbi0_frame=frame, sbi0_ready_bit=2 if mazda else 1)
+        if mazda and periph.C_PERIPH:
+            # Sample the resolver interrupt conversion at its own conversion end. Without this about one sample
+            # in twenty lands on the wrong excitation half and the firmware's angle snaps for one pass.
+            periph._L.pm_tjb_adcsync(self.m._p, 1)
+            if not os.environ.get("SH2A_ADC_LIVE"):
+                # Sensor supply monitor (0x30528: AD1DR17 x 0x61A >> 16, 1/256 V, 6.1 V full scale). The firmware
+                # faults outside 4.70..5.30 V (0x1459E), so mid-scale (3.05 V) is not a usable default.
+                periph._L.pm_adc_live(self.m._p, 1, 17, MAZDA_SENSOR_SUPPLY_RAW & 0xFFF0)
         if sci1_snapshot:
             end = MAZDA_SCI1_RX_OFFSET + MAZDA_SCI1_REPLY_BYTES
             self.m.set_sci_reply(1, ram[MAZDA_SCI1_RX_OFFSET:end])
+        elif mazda and periph.C_PERIPH:
+            # SCI1 is a clock-synchronous master (0x37614/0x37680, a RAM monitor port). The MCU supplies the
+            # clock, so a receive completes with nothing connected; an idle RXD line reads as 0xFF.
+            self.m.set_sci_reply(1, b"\xff" * MAZDA_SCI1_REPLY_BYTES)
         c.s.pc, c.s.r[15] = struct.unpack_from(">II", self.img)         # §6.2 reset: PC = @H'0, SP = @H'4
         c.s.sr = 0xF0; c.s.vbr = 0                                      # Table 2.2: SR.I = 1111, VBR = 0
         self.stops = sorted(set(stops))                                 # PCs to count (hit counter + timestamps)
@@ -216,6 +229,8 @@ if __name__ == "__main__":
     ap.add_argument("--regs", action="store_true", help="list peripheral registers touched")
     ap.add_argument("--spi-master", action=argparse.BooleanOptionalAction,
                     help="enable the placeholder external SPI master on SBI0 (default for mazda-cx5)")
+    ap.add_argument("--companion", action=argparse.BooleanOptionalAction, default=True,
+                    help="mazda-cx5: model the companion IC question/answer link on SBI0 (default on)")
     ap.add_argument("--eeprom", help="real EEPROM data-MAT dump (32 KiB, H'80100000-H'80107FFF)")
     ap.add_argument("--eeprom-ff", action="store_true", help="EXPERIMENTAL: erased EEPROM bytes read as H'FF instead of a strict stop")
     a = ap.parse_args()
@@ -223,8 +238,12 @@ if __name__ == "__main__":
     if a.eeprom:
         periph.EEPROM_IMAGE = open(os.path.expanduser(a.eeprom), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
     try:
-        b = Boot(a.img, spi_master=a.spi_master, target=a.target, sram_path=a.sram_init)
-    except (OSError, ValueError) as e:
+        mk = lambda: Boot(a.img, spi_master=a.spi_master, target=a.target, sram_path=a.sram_init)
+        b = mk()
+        if a.companion and a.target == "mazda-cx5" and b.m.sbi[0].master is not None and periph.C_PERIPH:
+            import mazda_companion
+            mazda_companion.install(b, mk)
+    except (OSError, ValueError, RuntimeError) as e:
         ap.error(str(e))
     t0 = time.time()
     b.run(a.steps, None if a.ms is None else int(a.ms * 1e-3 * periph.F_SYS))

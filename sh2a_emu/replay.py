@@ -18,9 +18,9 @@ send-to-echo-read latency). `--timing m4` reproduces the M4 mapping (V0 = BOOT, 
 Mazda uses the recorded bus-0 frames and transmit echoes in batch order, with a linear clock mapping.
 Usage: python3 replay.py replay_data/be_33.pkl --start 0 --dur 10 [--boot 1.0] [--out res.pkl]
 """
-import os, sys, time, pickle, argparse, collections, math
+import os, sys, time, pickle, argparse, bisect, collections, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import boot, periph, sensors
+import boot, periph, sensors, timing
 
 H = os.path.dirname(os.path.abspath(__file__))
 import paths
@@ -99,7 +99,51 @@ def build_mazda_frames(d, tmap, duration):
     return frames
 
 
-def mazda_sensor_series(d):
+CAPTURE_GAP_MIN = 0.25                  # s without any bus-0 frame = a hole in the capture, not a silent bus
+MAZDA_COUNTED_IDS = (0x242, 0x243)      # byte 0 high nibble counts, byte 7 = ~sum
+
+
+def mazda_next_counted(data):
+    """The next frame of a camera ID the firmware checks for a moving counter: +1 count, checksum - 1."""
+    if len(data) != 8: return data
+    count = ((data[0] >> 4) + 1) & 0xF
+    step = count - (data[0] >> 4)
+    return bytes([(count << 4) | (data[0] & 0xF)]) + data[1:7] + bytes([(data[7] - step) & 0xFF])
+
+
+def fill_capture_gaps(frames, min_gap=CAPTURE_GAP_MIN, advance=None):
+    """Bridge holes in the capture. The panda records nothing for about a second while openpilot takes over
+    (every ID stops and resumes together, the EPS's own frames included), but the EPS kept receiving: its
+    logged status shows no timeout. Each periodic ID is continued through the hole at its own period with its
+    last data; advance = {addr: fn(data) -> next data} steps frames that carry a counter.
+    Returns (frames, [(start_s, end_s, added)])."""
+    advance = advance or {}
+    holes = [(a[0], b[0]) for a, b in zip(frames, frames[1:]) if b[0] - a[0] > min_gap * F]
+    if not holes: return frames, []
+    by_id = collections.defaultdict(list)
+    for f in frames: by_id[f[1]].append(f)
+    times = {addr: [f[0] for f in fs] for addr, fs in by_id.items()}
+    added, report = [], []
+    for lo, hi in holes:
+        n0 = len(added)
+        for addr, fs in by_id.items():
+            end = bisect.bisect_right(times[addr], lo)
+            before = fs[max(0, end - 11):end]
+            if len(before) < 3: continue
+            period = timing._pc([b[0] - a[0] for a, b in zip(before, before[1:])], 50)
+            if period <= 0 or period > 0.2 * F or lo - before[-1][0] > 3 * period: continue
+            last = before[-1]; data = bytes(last[4]); t = last[0] + period; step = advance.get(addr)
+            while t < hi - period // 2:
+                if step: data = step(data)
+                added.append((int(t), addr, last[2], last[3], data, "gapfill"))
+                t += period
+        report.append((lo / F, hi / F, len(added) - n0))
+    out = frames + added
+    out.sort(key=lambda frame: frame[0])
+    return out, report
+
+
+def mazda_sensor_series(d, smooth=True):
     """The saved EPS measurements drive the ADCs without entering CAN RX."""
     angle, torque = [], []
     for log_time, addr, data, src in _mazda_log_frames(d):
@@ -111,7 +155,39 @@ def mazda_sensor_series(d):
                 angle.append((log_time, (raw - 16000) / 10))
         elif addr == 0x240 and data[0] < 0xFE:
             torque.append((log_time, data[0] - 127))
+    if smooth:
+        angle, torque = smooth_samples(angle), smooth_samples(torque)
     return tuple(sensors.Series(*zip(*sorted(samples))) if samples else None for samples in (angle, torque))
+
+
+def smooth_samples(samples, reach=3):
+    """The log gives the sensor values at CAN resolution (0.1 deg, 1 torque count) with host batch timestamps.
+    Interpolating that directly puts steps of 12 electrical degrees and rate spikes on the resolver. Timestamps
+    are refitted to a straight line per uninterrupted run (the EPS sends at a fixed period), then the values
+    pass a centred triangular window of +-reach samples, which adds no delay."""
+    samples = sorted(samples)
+    if len(samples) < 2 * reach + 2: return samples
+    period = timing._pc([b[0] - a[0] for a, b in zip(samples, samples[1:])], 50)
+    runs = [[samples[0]]]
+    for sample in samples[1:]:
+        if sample[0] - runs[-1][-1][0] > 3 * period: runs.append([])
+        runs[-1].append(sample)
+    return [point for run in runs for point in _smooth_run(run, reach)]
+
+
+def _smooth_run(run, reach):
+    n = len(run)
+    times = [t for t, _ in run]; values = [v for _, v in run]
+    if n > 2:
+        mean_k = (n - 1) / 2; mean_t = sum(times) / n
+        slope = sum((k - mean_k) * (t - mean_t) for k, t in enumerate(times)) / sum((k - mean_k) ** 2 for k in range(n))
+        times = [mean_t + slope * (k - mean_k) for k in range(n)]
+    out = []
+    for k in range(n):
+        r = min(reach, k, n - 1 - k)                  # symmetric at the ends of a run, so no bias there
+        span = range(k - r, k + r + 1)
+        out.append((times[k], sum((r + 1 - abs(j - k)) * values[j] for j in span) / (r + 1) ** 2))
+    return out
 
 
 def fix_mazda_sbi0_checksum(frame):
@@ -250,13 +326,19 @@ def make_parser():
     ap.add_argument("--chunk", type=float, default=0.25)
     ap.add_argument("--ke", type=float, default=None, help="resolver electrical deg per steering deg (target-specific default)")
     ap.add_argument("--no-torque", action="store_true"); ap.add_argument("--no-resolver", action="store_true")
-    ap.add_argument("--no-spi-cksum-fix", action="store_true")
+    ap.add_argument("--no-spi-cksum-fix", action="store_true", help="mazda-cx5: only with --no-companion")
+    ap.add_argument("--eeprom", help="data-MAT dump (32 KiB). mazda-cx5: holds the vehicle configuration that selects the LKAS variant")
+    ap.add_argument("--no-companion", action="store_true",
+                    help="mazda-cx5: replay the snapshot SBI0 frame instead of modelling the companion IC")
+    ap.add_argument("--no-power", action="store_true", help="mazda-cx5: constant bridge supply instead of the power-stage model")
+    ap.add_argument("--no-gap-fill", action="store_true", help="mazda-cx5: leave holes in the CAN capture unbridged")
+    ap.add_argument("--raw-sensors", action="store_true", help="mazda-cx5: interpolate the logged angle and torque as captured, without smoothing")
     ap.add_argument("--spi-qa", action="store_true", help="PLACEHOLDER partner Q/A: advance frame word 7 per consumed frame")
     ap.add_argument("--probe", default="", help="comma-separated hex PCs: print time/regs/fault words at each hit")
     ap.add_argument("--probe-max", type=int, default=20)
     ap.add_argument("--tx-lat", type=float, default=None, help="sendcan->bus latency in ms (default TX_LAT)")
     ap.add_argument("--wwatch", default="", help="lo,hi,mask (hex): report writer PCs of [lo,hi) values with mask bits")
-    ap.add_argument("--no-spi-torque", action="store_true", help="keep the captured SBI0 partner torque bytes")
+    ap.add_argument("--no-spi-torque", action="store_true", help="keep the captured SBI0 partner torque bytes (mazda-cx5: only with --no-companion)")
     ap.add_argument("--no-pe0", action="store_true", help="M4 behaviour: PE0/PE4 read their latch (0)")
     ap.add_argument("--standin-supply", action="store_true",
                     help="STAND-IN (off by default): force the power-up supply/FET check to its live steady state; see STANDIN_SUPPLY")
@@ -277,8 +359,14 @@ def setup_mazda(a, stops):
         raise ValueError("the segment contains no bus-0 CAN frames")
     a.tmap = TimeMap(a.start, a.boot)
     a.frames = build_mazda_frames(d, a.tmap, a.dur)
+    if not a.no_gap_fill:
+        a.frames, holes = fill_capture_gaps(a.frames, advance={addr: mazda_next_counted for addr in MAZDA_COUNTED_IDS})
+        for lo, hi, n in holes:
+            print(f"capture hole {a.tmap.log(lo):.2f}..{a.tmap.log(hi):.2f} s (log time): bridged with {n} repeated frames", flush=True)
     if not a.frames:
         raise ValueError("no bus-0 replay frames in the requested time window")
+    if a.eeprom:
+        periph.EEPROM_IMAGE = open(os.path.expanduser(a.eeprom), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
     motor_on = periph.MOTOR_ON
     try:
         periph.MOTOR_ON = False  # Clarity's phase-current model uses firmware-specific RAM cells.
@@ -287,13 +375,24 @@ def setup_mazda(a, stops):
         periph.MOTOR_ON = motor_on
     sens = None
     if not a.no_sensors:
-        angle, torque = mazda_sensor_series(d)
+        angle, torque = mazda_sensor_series(d, smooth=not a.raw_sensors)
         angle = None if a.no_resolver else angle
         torque = None if a.no_torque else torque
         if angle is not None or torque is not None:
             sens = sensors.MazdaSensors(b.m, a.tmap, F, angle, torque, ke=a.ke)
-    setup_mazda_sbi0(b.m, sens, echo_torque=sens is not None and sens.torque is not None and not a.no_spi_torque,
-                     fix_checksum=not a.no_spi_cksum_fix)
+    echo_torque = sens is not None and sens.torque is not None and not a.no_spi_torque
+    if a.no_companion:
+        setup_mazda_sbi0(b.m, sens, echo_torque=echo_torque, fix_checksum=not a.no_spi_cksum_fix)
+    else:
+        import mazda_companion
+        def scratch():
+            try:
+                periph.MOTOR_ON = False
+                return boot.Boot(a.img, target=a.target, sram_path=a.sram_init)
+            finally:
+                periph.MOTOR_ON = motor_on
+        adc = (lambda now: (sens.ad0(3, now) >> 8, sens.ad0(5, now) >> 8)) if echo_torque else None
+        mazda_companion.install(b, scratch, sensors=sens, adc=adc, power=not a.no_power, motor=not a.no_motor)
     can = b.m.can[0]
     tx = []
     can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))

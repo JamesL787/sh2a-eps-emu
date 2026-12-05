@@ -61,7 +61,7 @@ typedef struct { int unit; u32 base, cr, adf; i64 active_until, scan_start; int 
                  int vec, dctg; int vmode; int live[48]; u64 unknown[48];
                  i64 ic_until; int ic_ch; u32 ic_pend, ic_esr0, ic_esr_read; u64 ics; } adc_t;   /* AD1 interrupt conversion (TJB) */
 typedef struct { int present; int phase; int k; u64 frames, words, underruns, ignored; i64 frame_start, last, period, word, lead, trail;
-                 int n; u32 data[64]; i64 frame_rx; int on_frame; } master_t;
+                 int n; u32 data[64]; i64 frame_rx; int on_frame; int wait_slave; u32 req_port; int req_bit; } master_t;
 typedef struct { u32 base; u32 cr0, sptef, sprf, err; int has_txbuf, has_shift; u32 txbuf, shift, rxbuf; int tx_cond, rx_cond; u32 sr_read;
                  u64 tx_words; master_t ms; } sbi_t;
 typedef struct { i64 t; u32 ident; uint8_t ext, rtr, dlc, data[8]; } canfr_t;
@@ -1018,17 +1018,33 @@ static i64 master_next(sbi_t *s) {
     if (m->phase == 2) return m->last + m->trail;
     return imax(m->frame_start + m->lead, m->last + m->word);
 }
+static int master_request(pm_t *p, master_t *m, int level) {       /* the slave's request line: an output latch bit */
+    for (int k = 0; k < p->nport; k++) if (p->port[k].addr_r == m->req_port) return (int)((p->port[k].pr >> m->req_bit) & 1) == level;
+    return 1;
+}
 static void sbi_advance(pm_t *p, int i, i64 now) {
     sbi_t *s = &p->sbi[i]; master_t *m = &s->ms;
     if (!m->present) return;
     for (;;) {
         i64 t = master_next(s);
         if (t == NONE_T || t > now) return;
-        if (m->phase == 0) { m->phase = 1; m->k = 0; continue; }
+        if (m->phase == 0) {
+            /* request-driven peer: ready stays low until the slave releases its request line, which the Mazda
+               image does in its DMA-end interrupt after it has seen ready low (0x5CEAA..0x5CF20). */
+            if (m->wait_slave && m->frames > 0 && !master_request(p, m, 1)) { m->frame_start = t + m->word; continue; }
+            m->phase = 1; m->k = 0; continue;
+        }
         if (m->phase == 2) {
             m->phase = 0; m->frames++;
             if (m->on_frame && p->pycb) p->pycb(PYCB_FRAME, i, 0, 0);
             m->frame_start = imax(m->frame_start + m->period, t); continue;
+        }
+        if (m->wait_slave && m->k == 0 && !((s->cr0 & 0x40) && s->has_shift && master_request(p, m, 0))) {
+            /* request-driven peer: ready is high, the first clock waits for the request line. The slave pulls it
+               low last (0x5CE14), after loading its first word and marking itself busy. Clocking on the unit
+               enable alone can finish the frame, and run the slave's completion interrupt, before that mark. */
+            m->frame_start = t; m->last = t - m->word;
+            continue;
         }
         u32 miso = m->data[m->k];
         if (m->k == 0) m->frame_rx = 0;
@@ -1572,6 +1588,9 @@ void pm_master_setup(cpu_t *c, int i, i64 period, i64 word, i64 lead, i64 trail,
 }
 void pm_master_data(cpu_t *c, int i, const u32 *d, int n, int on_frame) {
     master_t *m = &P_(c)->sbi[i].ms; if (n > 64) n = 64; memcpy(m->data, d, 4 * n); m->n = n; m->on_frame = on_frame;
+}
+void pm_master_wait(cpu_t *c, int i, int on, u32 req_port, int req_bit) {   /* request-driven peer, see sbi_advance */
+    master_t *m = &P_(c)->sbi[i].ms; m->wait_slave = on; m->req_port = req_port; m->req_bit = req_bit;
 }
 /* out: phase k frames words frame_start last underruns ignored frame_rx data[0..n) */
 int pm_master_get(cpu_t *c, int i, i64 *out) {
