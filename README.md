@@ -9,7 +9,9 @@ flash/EEPROM, ports, DMA), replays CAN logs you supply, and lets you check a mod
 
 ## Supported targets
 
-The 2025 Mazda CX-5 has an [experimental boot profile](#2025-mazda-cx-5-boot) in `boot.py`.
+The 2025 Mazda CX-5 has an [experimental boot profile](#2025-mazda-cx-5-boot) in `boot.py`, and the 2022 CX-5 EPS
+(R5F72A07, 384 KiB code flash, same boot and app) has flash tooling with a boot-mode and CCP harness in `mazda/flash/`
+(see [Code flash reprogramming](#code-flash-reprogramming)). The Mazda3 application has its own harness in `mazda/`.
 The Honda and Acura targets below use the family bench.
 
 | flash | family | vehicle | part number (`CAR` key in `family.py`) |
@@ -40,7 +42,10 @@ A collection image whose loader areas are erased gets them from a donor image of
 | `sh2a_emu/plant.py`, `plant2.py`, `tjb_plant.py`, `tjb_power.py`, `family_current.py` | steering plant, THR-family plant and power-stage models, motor-current models |
 | `sh2a_emu/family.py` | per-car image assembly, keyed EEPROM, THR bench |
 | `sh2a_emu/mazda_companion.py`, `mazda_power.py`, `mazda_plant.py`, `mazda_compare.py` | 2025 Mazda CX-5: companion IC, power stage and motor, closed-loop column, replay comparison |
+| `sh2a_emu/flash_model.py` | code flash (user MAT) program/erase model: block map, page state, lock bits, Table 30.25 timing |
+| `sh2a_emu/mazda_flash_harness.py`, `stub_driver.py`, `stub_demo.py`, `flash_selftest.py` | CX-5 boot-mode harness (UDS on emulated time, power cycles, external watchdog), stub RAM driver, demo and self-test; see `FLASH_EMU.md` |
 | `mazda/` | Mazda3 application (G0H7W21A) harness on the Python backend, see `mazda/README.md` |
+| `mazda/flash/` | CX-5 flash tooling: key and cipher from your image, RAM flash driver, update containers and UDS flasher, CCP client, emulator integration runs; see `mazda/flash/README.md` |
 | `sh2a_emu/rlog_extract.py` | turn openpilot rlogs into the replay-log pickle (needs an openpilot checkout, `OPENPILOT_DIR`) |
 | `tools/boot_probe.py`, `stress_run.py` | boot-only probe per car; chip-level stress run |
 | `tests/test_smoke.py` | smoke test, **no firmware needed** |
@@ -180,6 +185,19 @@ The output pickle adds `plant_trace` (4 ms: speed, hand and column angle, torsio
 The mechanical and driver parameters are placeholders (`PLANT_<NAME>` overrides them), and one `0x240` count is
 taken as 0.1 Nm. Runs at about a quarter of real time.
 
+### Code flash reprogramming
+
+`FLASH_EMU.md` describes the ROM P/E model and the boot-mode harness; `mazda/flash/README.md` the tools and what is
+and is not proven. In short: a full UDS flash of the CX-5 EPS and its restore run on the unit's own boot code with
+our RAM driver in the emulator, byte for byte; nothing has run on hardware. The security-access secret, the download
+byte tables and the CCP key constant are read from your image at run time and are not stored in the repository.
+
+```bash
+export SH2A_IMAGE=... SH2A_SRAM_DUMP=... SH2A_EEPROM=...
+python3 sh2a_emu/flash_selftest.py
+python3 -m pytest -q mazda/flash        # also runs without inputs, on a stand-in image
+```
+
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).
 **Only unpickle files you created** (pickle executes code).
@@ -187,7 +205,9 @@ Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `ca
 ## What is modelled, and what is a stand-in
 Modelled from the hardware manual / traced firmware behaviour: core ISA and manual cycle counts, interrupt controller and
 priority, MTU/CMT timers, A/D scan + DMA, CAN mailboxes, SBI/SCI, watchdog, data-MAT EEPROM and flash command unit,
-ports, reset/power-up sequence.
+ports, reset/power-up sequence. Code flash ROM P/E mode (FCU program/erase commands, block map of the R5F72A07,
+lock bits, Table 30.25 timing) when a `flash_model.RomFlash` is attached, as the flash harness does; the external
+watchdog on PA5 in the flash harness.
 Stand-ins (see `periph.PLACEHOLDERS`, `replay.py` `--standin-*`/`--supply-model`): external SPI "partner" ASIC, analog
 front end (constants), supply sequence, motor/inverter (first-order current model), resolver and torque sensor
 (driven from logged CAN fields), EEPROM contents (your dump).
@@ -197,7 +217,8 @@ front end (constants), supply sequence, motor/inverter (first-order current mode
 - Several firmware-trace addresses (state words, fault cells, scheduler PCs) in `replay.py`/`stress_run.py` describe the
   Clarity-family application builds this was developed on; other families need their own.
 - Boot of every family is exercised only with images you provide; this repository cannot demonstrate it without them.
-- The payload encoding and security-access algorithms of the manufacturer are not included.
+- No manufacturer secret, cipher table or key constant is included. `mazda/flash/image_secrets.py` reads them from
+  your image at run time; the generic LFSR key algorithm and the CCP key formula are code.
 
 ## License
 MIT, see `LICENSE`.

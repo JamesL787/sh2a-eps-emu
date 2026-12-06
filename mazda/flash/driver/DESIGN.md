@@ -5,7 +5,8 @@ Target: Renesas SH72A0 (SH-2A), boot KJ01-3210X-A-00, app KSD5-3210X-C-00. The d
 run in this repository's emulator against the real KJ01 boot (`../integration/uds/RESULTS.md`); sections 1-9 were
 written before that run and section 10 lists what it checked. Tags: **[read]** seen in the stock image (sha256
 a7cb3861...) or the Renesas manual R01UH0164EJ0100, **[tested]** checked by a script, **[inferred]** reasoning.
-An independent review of the driver source is still in progress and may lead to follow-up fixes.
+An independent review of the driver source found nothing critical or high; its fixes are pending and will follow
+as a separate commit.
 
 ## 1. Result
 
