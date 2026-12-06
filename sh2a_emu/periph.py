@@ -382,6 +382,7 @@ class MTU(Device):
     """§16 MTU-III. Register map Table 16.4-16.7; start registers MT01234STR (CST4,CST3,CST2..0), MT67STR (CST7,CST6),
     MT5STR (§16.2.13). Status flags are 'write 0 to clear after reading 1' (§16.2.7 note *)."""
     name = "mtu"
+    SYNC_CHANNELS = (2, 3, 4, 6)
     def __init__(self, m):
         super().__init__(m)
         A, B, C, D = 0, 1, 2, 3
@@ -426,9 +427,8 @@ class MTU(Device):
     # ---- synchronous carrier group (§16.2.14 MTSY/SYNC, CCLR=011 synchronous clearing; §16.2.10 MT6SYC;
     #      §16.3.8 complementary PWM; §16.2.29 MT4ADSRCR A/D start requests; §16.2.15 MTCSYSTR)
     # While MT0 runs with CCLR=110 (cleared by MT0GRD compare), every channel that is synchronously cleared by it
-    # (MT3/MT4 with CCLR=011 and SYNC3/4=1 together with SYNC0; MT6 with MT6SYC.CE0D=1) restarts at each MT0 clear:
-    # complementary-PWM MT3CNT from MT34DTD and MT4CNT from 0, counting up (Table 16.73, §16.3.8 (m)); normal-mode MT6
-    # from 0. Their counters are therefore pure functions of the time since the last MT0 clear.
+    # (MT2/MT3/MT4 with CCLR=011 and the corresponding SYNC bit set together with SYNC0; MT6 with MT6SYC.CE0D=1)
+    # restarts at each MT0 clear. Complementary-PWM MT3 starts from MT34DTD. The other counters start from zero.
     def _synced(self, i):
         if self._syc is None:
             self._syc = {j: self._synced_compute(j) for j in (0, 1, 2, 3, 4, 6, 7)}
@@ -436,6 +436,8 @@ class MTU(Device):
     def _synced_compute(self, i):
         c = self.ch[i]
         if not self.ch[0].running or ((self.ch[0].cr >> 5) & 7) != 6: return False
+        if i == 2:
+            return ((c.cr >> 5) & 3) == 3 and (self.sy01234 & 0x05) == 0x05
         if i in (3, 4):
             # CURRENT: the app's AD1 ISR (FUN_44DEA, 0x44E1C/0x44E24) writes MT3CR = MT4CR = 0 (CCLR=000) whenever a
             # compare register is < 0x3D and 0x60 otherwise; with real duties reaching the compare registers (buffer
@@ -489,17 +491,18 @@ class MTU(Device):
                 if off < P: ev.append((off, ("ad", name)))
             if self.ch[3].ien & 1 or self.ch[4].ien & 0x10:
                 raise StrictStop("complementary-PWM TGIA3/TCIV4 interrupts enabled: not modeled")
-        if self._synced(6) and not (self.ch[6].md & 0xF):
-            c6 = self.ch[6]; tl6 = c6.tick_len()
-            off = (c6.gr["A"]) * tl6 + tl6          # flag set on the count after MTCNT=MTGRA (§16.2.7)
-            if c6.ien & 0x80 and off < P: ev.append((off, ("ad", "TRGA6N")))
-            if c6.ien & 0x1F: raise StrictStop("MT6 TGI interrupts in synchronous mode not modeled")
+        for i in (2, 6):
+            c = self.ch[i]
+            if not self._synced(i) or c.md & 0xF: continue
+            off = (c.gr["A"] + 1) * c.tick_len()     # count after MTCNT=MTGRA (§16.2.7)
+            if c.ien & 0x80 and off < P: ev.append((off, ("ad", f"TRGA{i}N")))
+            if c.ien & 0x1F: raise StrictStop(f"MT{i} TGI interrupts in synchronous mode not modeled")
         return sorted(ev)
     def advance(self, now):
         for i, c in self.ch.items():
-            if i in (3, 4, 6) and self._synced(i): continue
+            if self._synced(i): continue
             c.advance(now)
-        if self.ch[0].running and any(self._synced(i) for i in (3, 4, 6)):
+        if self.ch[0].running and any(self._synced(i) for i in self.SYNC_CHANNELS):
             evs = self._carrier_events()
             if evs:
                 t = self.cg_last
@@ -525,8 +528,8 @@ class MTU(Device):
             for adc in self.m.adcs: adc.mtu_trigger(name)
     def next_event(self):
         now = self.m.now()
-        ts = [t for i, c in self.ch.items() if not (i in (3, 4, 6) and self._synced(i)) for t in [c.next_event(now)] if t is not None]
-        if self.ch[0].running and any(self._synced(i) for i in (3, 4, 6)):
+        ts = [t for i, c in self.ch.items() if not self._synced(i) for t in [c.next_event(now)] if t is not None]
+        if self.ch[0].running and any(self._synced(i) for i in self.SYNC_CHANNELS):
             evs = self._carrier_events()
             if evs:
                 n = self._next_carrier(max(now, self.cg_last), evs)
@@ -570,17 +573,25 @@ class MTU(Device):
     def _buf_active(self):
         return self.ch[0].running and self._synced(3) and self._synced(4) and self._cpwm()
     def _set_run(self):
-        now = self.m.now(); self.invalidate()
+        now = self.m.now()
+        # channels that follow the MT0 carrier are not advanced on their own: when this write stops or starts them
+        # together with MT0, take their counter from the carrier law as it was before the write
+        syn = {i: self._cnt_synced(i, now) for i in (2, 3, 4, 6) if self.ch[i].running and self._synced(i)}
+        self.invalidate()
         if not self.ch[0].running and (self.str01234 & 1): self.cg_last = now; self.cg_origin = now
         for i, bit in ((0, 0), (1, 1), (2, 2), (3, 6), (4, 7)):
             c = self.ch[i]; r = bool((self.str01234 >> bit) & 1)
             if r != c.running:
-                c.advance(now); c.running = r; c.t0 = now; c.frac = 0
+                if i in syn: c.cnt = syn[i]
+                else: c.advance(now)
+                c.running = r; c.t0 = now; c.frac = 0
                 if r and not self._synced(i): c.tick_len(); c.period()  # validate config at start (strict)
         for i, bit in ((6, 6), (7, 7)):
             c = self.ch[i]; r = bool((self.str67 >> bit) & 1)
             if r != c.running:
-                c.advance(now); c.running = r; c.t0 = now; c.frac = 0
+                if i in syn: c.cnt = syn[i]
+                else: c.advance(now)
+                c.running = r; c.t0 = now; c.frac = 0
                 if r and not self._synced(i): c.tick_len(); c.period()
     def read(self, a, n):
         self.advance(self.m.now())
@@ -594,7 +605,7 @@ class MTU(Device):
             if f == "sr":
                 c._sr_read = c.sr; return c.sr
             if f == "cnt":
-                if ch in (3, 4, 6) and self._synced(ch): return self._cnt_synced(ch, self.m.now())
+                if self._synced(ch): return self._cnt_synced(ch, self.m.now())
                 return c.cnt
             if ch in (3, 4): self.buf_sync(self.m.now())
             return c.gr[f[2]]
@@ -608,7 +619,7 @@ class MTU(Device):
         f = self.map.get(a)
         if not f or f[1] != "cnt" or n != 2: return None
         ch, c = f[0], self.ch[f[0]]
-        if ch in (3, 4, 6) and self._synced(ch): return None
+        if self._synced(ch): return None
         if not c.running: return ("const", r, 0)
         if c.md & 0xF: return None
         P, clr = c.period()
@@ -846,10 +857,12 @@ class FCU(Device):
     FASTAT (§25.3.2): CMDLK b4 = OR of the error bits; EEPAE b3 etc. are write-0-to-clear.
     EEPROM area reads: read mode -> data MAT; P/E status-read mode -> FSTATR0 value (§25.6.2 (3));
     P/E normal mode -> EEPROM access error (EEPAE, ILGLERR, command lock).
-    ROM P/E (FENTRY0=1) commands are not modeled (strict)."""
+    FLASH (2026-12-05): ROM P/E mode (FENTRY0=1, §24.6) is modeled only when a flash_model.RomFlash is attached
+    (attach_rom); without one FENTRY0=1 stays a strict stop as before. See _rom_* below and FLASH_EMU.md."""
     name = "fcu"
     FSTATR0, FSTATR1, FENTRYR, FASTAT = 0xFFFFA900, 0xFFFFA901, 0xFFFFA902, 0xFFFFA810
     EEPBCCNT, EEPBCSTAT, EEPMAT, FRESETR, FCMDR = 0xFFFFA91A, 0xFFFFA91E, 0xFFFFAB00, 0xFFFFA906, 0xFFFFA90A
+    FPROTR, PBAN, FCURAME, FMODR, FPESTAT = 0xFFFFA904, 0xFFFFA938, 0xFFFFA854, 0xFFFFA802, 0xFFFFA91C
     def __init__(self, m):
         super().__init__(m)
         self.fentry = 0; self.err = 0; self.fastat_err = 0
@@ -861,10 +874,25 @@ class FCU(Device):
             assert len(EEPROM_IMAGE) == 0x8000
             self.eep = bytearray(EEPROM_IMAGE); self.written = bytearray(1 if b != 0xFF else 0 for b in EEPROM_IMAGE)
         self.cmd_log = []; self.erased_reads = collections.Counter()
+        self.cmd_t = []                  # FLASH: m.now() of each cmd_log entry (parallel list)
+        # FLASH: ROM P/E state (§24.3.8-24.3.15, §24.6). Volatile across an MCU reset (a new Machine), FRESET resets the
+        # registers marked *1 in Table 24.3 but not the arrays or the FCU RAM.
+        self.rom = None                  # flash_model.RomFlash or None
+        self.fprotcn = 0; self.notified = None; self.fcrme = 0; self.freset = 0; self.freset_t = None
+        self.rom_mode = "normal"; self.rom_op = None; self.fpestat = 0
+        self.fw_ram = {}                 # FCU RAM bytes written by the CPU: offset -> value
+        self.fw_ram_ok = 0               # of those, bytes equal to the firmware-area byte at the same offset
+        self.notes = []                  # (t_s, text) FLASH diagnostics (warnings that are not errors)
+    def attach_rom(self, rom):
+        """FLASH: enable the ROM P/E model with a flash_model.RomFlash (its data is mirrored into the CPU ROM region)."""
+        self.rom = rom
+        rom.clock = lambda: self.m.now() / F_SYS
     def _t(self, sec): return self.m.now() + max(1, int(sec * F_SYS))
     def _fstatr0(self):
         return (0x80 if self.busy_until is None else 0) | self.err
     def claims_mem(self, a):
+        if self.rom is not None and (FCU_FW_AREA[0] <= a < FCU_FW_AREA[1] or FCU_RAM_AREA[0] <= a < FCU_RAM_AREA[1]):
+            return True
         return EEP_BASE <= a < EEP_END or 0x80800000 <= a < 0x80880000
     def read(self, a, n):
         self.advance(self.m.now())
@@ -877,10 +905,17 @@ class FCU(Device):
         if a == self.EEPBCCNT: return self.bccnt
         if a == self.EEPMAT: return self.eepsel
         if a == self.FCMDR: return self.fcmdr
+        if self.rom is not None:
+            if a == self.FPROTR: return self.fprotcn
+            if a == self.FPESTAT: return self.fpestat
+            if a == self.FCURAME: return self.fcrme
         return self.other.get(a, reset_value(self.m.regdb[a][1]))
     def write(self, a, n, v):
         self.advance(self.m.now())
         if a == self.FENTRYR:
+            if self.rom is not None and (self.fentry & 1 or self.rom_op is not None or
+                                         (n == 2 and (v >> 8) == 0xAA and v & 1)):
+                return self._rom_fentryr(n, v)
             if n == 2 and (v >> 8) == 0xAA and self.busy_until is None:
                 new = v & 0x81
                 if new and self.fentry: new = 0          # written while not H'0000 -> becomes 0 (§24.3.8)
@@ -888,7 +923,7 @@ class FCU(Device):
             else:
                 self.fentry = 0
             self.mode = "normal" if self.fentry else "read"
-            if self.fentry & 1: raise StrictStop("FENTRY0=1 (ROM P/E mode) not modeled")
+            if self.fentry & 1: raise StrictStop("FENTRY0=1 (ROM P/E mode) not modeled (no RomFlash attached)")
             return
         if a == self.FASTAT:
             self.fastat_err &= ~((~v) & 0x8F); return               # R/(W)*: write 0 after reading 1 clears
@@ -897,13 +932,30 @@ class FCU(Device):
             if n == 2 and (v >> 8) == 0xB3: self.eepsel = v & 1
             return
         if a == self.FRESETR:
+            if self.rom is not None: return self._rom_freset(n, v)
             if n == 2 and (v >> 8) == 0xCC and (v & 1): self.__init__(self.m)   # FRKEY H'CC per §24.3.10 figure
             return
+        if self.rom is not None:
+            if a == self.FPROTR:                          # §24.3.9: H'55 key, word access, only while FENTRYR != 0
+                self.fprotcn = 1 if (n == 2 and (v >> 8) == 0x55 and v & 1 and self.fentry) else 0
+                return
+            if a == self.FCURAME:                         # §24.3.5: H'C4 key, word access; key not retained
+                if n == 2 and (v >> 8) == 0xC4: self.fcrme = v & 1
+                return
+            if a == self.PBAN:
+                if self.busy_until is not None: self._rom_fail("PBAN written while FRDY=0 (§24.3.15: do not change during P/E)", 0x40)
+                self.other[a] = v & 0xFF; return
         self.other[a] = v
     # ---- EEPROM / FCU command area
     def mem_read(self, a, n):
         self.advance(self.m.now())
+        if self.rom is not None and not (EEP_BASE <= a < EEP_END):
+            return self._rom_mem_read(a, n)
         if not (EEP_BASE <= a < EEP_END): raise StrictStop(f"read of ROM P/E area {a:#x}")
+        if self.rom is not None and self.fentry & 1:
+            raise StrictStop(f"EEPROM read {a:#x} in ROM P/E mode (§25.6.2 (1): the EEPROM cannot be read)")
+        if self.rom is not None and self.freset:
+            raise StrictStop(f"EEPROM read {a:#x} while FRESETR.FRESET=1 (§24.3.10)")
         if self.fentry & 0x80:
             if self.mode == "status": return self._fstatr0() if n == 1 else (self._fstatr0() << 8)
             self.fastat_err |= 0x08; self.err |= 0x40              # EEPAE + ILGLERR -> command lock (§25.3.2)
@@ -919,12 +971,17 @@ class FCU(Device):
         return int.from_bytes(self.eep[o:o + n], "big")
     def mem_write(self, a, n, v):
         self.advance(self.m.now())
+        if self.rom is not None and not (EEP_BASE <= a < EEP_END):
+            return self._rom_mem_write(a, n, v)
         if not (EEP_BASE <= a < EEP_END): raise StrictStop(f"write {v:#x} to ROM P/E area {a:#x} (ROM programming)")
+        if self.rom is not None and self.freset:
+            raise StrictStop(f"EEPROM command write {a:#x} while FRESETR.FRESET=1 (§24.3.10)")
         if not (self.fentry & 0x80):
             self.fastat_err |= 0x08; self.err |= 0x40
             raise StrictStop(f"EEPROM write {a:#x} with FENTRYD=0 (access error)")
         if self.busy_until is not None: raise StrictStop(f"FCU command write {v:#x} while FRDY=0")
         self.seq.append((a, n, v)); self.cmd_log.append((self.m.cpu.s.steps, self.m.cpu.s.pc, a, n, v))
+        self.cmd_t.append(self.m.now())
         s = self.seq; c0 = s[0][2] & 0xFF if s[0][1] == 1 else None
         def done(mode="status"): self.seq = []; self.mode = mode
         if c0 == 0xFF: self.fcmdr = (0xFF << 8) | (self.fcmdr >> 8); done("normal"); return
@@ -936,6 +993,7 @@ class FCU(Device):
             ok = s[1][2] == 0x03 and all(x[2] == 0x0F0F and x[1] == 2 for x in s[2:5]) and s[5][2] == 0xD0
             if not ok: raise StrictStop(f"malformed peripheral clock notification sequence {s}")
             self.fcmdr = 0xE900 | (self.fcmdr >> 8)
+            if self.rom is not None: self._record_notify()
             self.busy_until = self._t(1e-6); done(); return
         if c0 == 0x71:                                   # blank check (FRDMD=1): 71, BA <- D0 (Table 25.9)
             if len(s) < 2: return
@@ -980,7 +1038,279 @@ class FCU(Device):
     def advance(self, now):
         if self.busy_until is not None and now >= self.busy_until:
             self.busy_until = None
+            if self.on_done is not None:
+                f = self.on_done; self.on_done = None; f()
     def next_event(self): return None              # completion only changes FRDY (polled); no interrupt modeled
+
+    # ================================================================ FLASH: ROM P/E mode (§24.6), RomFlash attached
+    def f_pba(self): return F_SYS / self.m.clock.pba_div
+    def _note(self, s): self.notes.append((round(self.m.now() / F_SYS, 6), s))
+    def _rom_fail(self, msg, ilgl=0x40, fastat=0, fpestat=None):
+        """An error the FCU latches (§24.8.2). Strict RomFlash: raise; otherwise set the bits (command-locked state)."""
+        pc = self.m.cpu.s.pc
+        try:
+            self.rom.fail(f"{msg} (pc={pc:#x})")
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        self.err |= ilgl; self.fastat_err |= fastat
+        if fpestat is not None: self.fpestat = fpestat
+        self.seq = []; self.rom_mode = "status"
+    def _block_rom(self, why):
+        self.m.cpu.set_block(0, 0x80000, why)
+    def _unblock_rom(self):
+        self.m.cpu.set_block(0, 0)
+    def fw_loaded(self):
+        """FCU firmware present in FCU RAM (§24.6.3 (1)): a full DMAC copy (C or Python DMAC) or a CPU copy of all
+        H'2000 bytes since this MCU reset. FCU RAM is not cleared by FRESET."""
+        n = getattr(self.m.dmac, "fcu_fw_copied", None)
+        if n is None: n = _L.pm_stat(self.m._p, 13, 0)
+        return n >= FCU_FW_AREA[1] - FCU_FW_AREA[0] or self.fw_ram_ok >= FCU_FW_AREA[1] - FCU_FW_AREA[0]
+    @staticmethod
+    def _fw_byte(o):
+        """PLACEHOLDER content of the FCU firmware area (not in any dump): a fixed pseudo-random byte per offset, so a
+        CPU copy to FCU RAM can be checked byte for byte."""
+        x = (o * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF
+        return (x >> 13) & 0xFF
+    def _record_notify(self):
+        """Peripheral clock A notification accepted (EEPROM or ROM P/E mode): remember what the FCU was told."""
+        pban = self.other.get(self.PBAN, 0) & 0xFF
+        self.notified = (pban, self.f_pba())
+        if abs(pban * 1e6 - self.f_pba()) > 0.5e6:
+            self._note(f"clock notification PBAN={pban} MHz but f(PBA)={self.f_pba() / 1e6:g} MHz")
+    def _rom_fentryr(self, n, v):
+        """§24.3.8 FENTRYR with the ROM model active."""
+        if self.busy_until is not None:
+            raise StrictStop(f"FLASH: FENTRYR write {v:#06x} while FRDY=0 (write not enabled, §24.3.8); P/E in progress")
+        if self.freset:
+            raise StrictStop(f"FLASH: FENTRYR write {v:#06x} while FRESETR.FRESET=1 (§24.3.10)")
+        if n != 2 or (v >> 8) != 0xAA:
+            raise StrictStop(f"FLASH: FENTRYR {'byte' if n != 2 else 'key'} write {v:#x}: register initialised to H'0000 "
+                             "(§24.3.8); not a deliberate exit, refused")
+        new = v & 0x81
+        if new == 0x81:
+            return self._rom_fail("FENTRYR = H'0081 (FENTRYR setting error, Table 24.15)")
+        if self.fentry and new:
+            raise StrictStop(f"FLASH: FENTRYR = {v:#06x} while FENTRYR = {self.fentry:#06x}: becomes H'0000 (§24.3.8); "
+                             "write H'AA00 first")
+        if new & 1:
+            if not self.fw_loaded():
+                raise StrictStop("FLASH: entering ROM P/E mode without the FCU firmware in FCU RAM (§24.6.3 (1))")
+            self.fentry = 1; self.mode = "read"; self.rom_mode = "normal"; self.seq = []
+            self._block_rom("ROM access while FENTRY0=1 (ROM P/E mode, Table 24.16 ROM access error)")
+            self.rom.event("enter_pe", "FENTRYR=H'AA01")
+            return
+        if new & 0x80:                                     # EEPROM P/E from read mode, ROM model attached
+            self.fentry = 0x80; self.mode = "normal"; return
+        # exit to read mode (§24.6.3 (3) Figure 24.16: only with no error latched)
+        if self.fentry & 1 and (self.err or self.fastat_err):
+            raise StrictStop(f"FLASH: leaving ROM P/E mode with error bits latched (FSTATR0={self._fstatr0():#04x}, "
+                             f"FASTAT={self.fastat_err:#04x}); Figure 24.16 requires a status clear first")
+        was = self.fentry
+        self.fentry = 0; self.mode = "read"; self.fprotcn = 0; self.seq = []
+        if was & 1:
+            self._unblock_rom(); self.rom.event("exit_pe", "FENTRYR=H'AA00")
+    def _rom_freset(self, n, v):
+        """§24.3.10 FRESETR with the ROM model active: FRESET=1 aborts P/E and initialises the *1 registers of Table 24.3
+        (FSTATR0/1, FENTRYR, FPROTR, FCMDR, FRAMECCR, FCPSR, FPESTAT, PBAN). Arrays and FCU RAM are kept."""
+        if n != 2 or (v >> 8) != 0xCC: return
+        if v & 1:
+            if self.freset: return
+            if self.busy_until is not None:
+                if self.rom_op is None:
+                    raise StrictStop("FLASH: FRESET while an EEPROM (data flash) command is in progress: the data-flash "
+                                     "target becomes indeterminate, which this model does not represent")
+                self.rom.abort(f"FRESET during {self.rom_op}: target left indeterminate")
+                self._note(f"FRESET aborted {self.rom_op}")
+            self.busy_until = None; self.on_done = None; self.rom_op = None
+            self.err = 0; self.fpestat = 0; self.fcmdr = 0xFFFF; self.fprotcn = 0; self.notified = None
+            self.other[self.PBAN] = 0; self.seq = []; self.rom_mode = "normal"
+            self.fentry = 0; self.mode = "read"
+            self.freset = 1; self.freset_t = self.m.now()
+            self._block_rom("ROM read while FRESETR.FRESET=1 (§24.3.10: do not read the ROM/EEPROM)")
+        else:
+            if not self.freset: return
+            held = (self.m.now() - self.freset_t) / F_SYS
+            self.freset = 0; self._unblock_rom()
+            self.rom.event("freset", f"held {held * 1e6:.1f} us")
+    def _rom_check_addr(self, a, what):
+        if not (0x80800000 <= a < 0x80800000 + 0x60000):
+            raise StrictStop(f"FLASH: {what} at {a:#x}: outside H'80800000-H'8085FFFF, the 384 KB user MAT "
+                             "of the R5F72A07 (512 KB parts are not modeled)")
+    def _rom_mem_read(self, a, n):
+        if FCU_FW_AREA[0] <= a < FCU_FW_AREA[1]:
+            o = a - FCU_FW_AREA[0]
+            return int.from_bytes(bytes(self._fw_byte(o + k) for k in range(n)), "big")
+        if FCU_RAM_AREA[0] <= a < FCU_RAM_AREA[1]:
+            if not self.fcrme: raise StrictStop(f"FLASH: FCU RAM read {a:#x} with FCURAME.FCRME=0 (§24.3.5)")
+            o = a - FCU_RAM_AREA[0]
+            if any(o + k not in self.fw_ram for k in range(n)):
+                raise StrictStop(f"FLASH: FCU RAM read {a:#x} of a byte never written (contents undefined)")
+            return int.from_bytes(bytes(self.fw_ram[o + k] for k in range(n)), "big")
+        self._rom_check_addr(a, "read")
+        if not (self.fentry & 1):
+            self._rom_fail(f"read of ROM P/E address {a:#x} with FENTRY0=0 (ROM access error, Table 24.16)", 0x40, 0x80)
+            return 0
+        if self.rom_mode == "status":
+            return self._fstatr0() if n == 1 else (self._fstatr0() << 8)
+        if self.rom_mode == "lockbit":
+            raise StrictStop(f"FLASH: lock bit read at {a:#x} (ROM lock bit read mode): this unit's lock bits are unknown")
+        self._rom_fail(f"read of ROM P/E address {a:#x} in ROM P/E normal mode (ROM access error, Table 24.16)", 0x40, 0x80)
+        return 0
+    def _rom_mem_write(self, a, n, v):
+        if FCU_RAM_AREA[0] <= a < FCU_RAM_AREA[1]:
+            if not self.fcrme: raise StrictStop(f"FLASH: FCU RAM write {a:#x} with FCURAME.FCRME=0 (§24.3.5)")
+            if self.fentry: raise StrictStop(f"FLASH: FCU RAM write {a:#x} with FENTRYR != 0 (§24.3.5: stop the FCU first)")
+            o = a - FCU_RAM_AREA[0]
+            for k in range(n):
+                b = (v >> (8 * (n - 1 - k))) & 0xFF
+                old_ok = self.fw_ram.get(o + k) == self._fw_byte(o + k)
+                self.fw_ram[o + k] = b
+                self.fw_ram_ok += (b == self._fw_byte(o + k)) - old_ok
+            return
+        if FCU_FW_AREA[0] <= a < FCU_FW_AREA[1]:
+            raise StrictStop(f"FLASH: write to the FCU firmware area {a:#x}")
+        self._rom_check_addr(a, f"FCU command write {v:#x}")
+        if not (self.fentry & 1):
+            return self._rom_fail(f"FCU command write {v:#x} to {a:#x} with FENTRY0=0 (ROM access error, Table 24.16)", 0x40, 0x80)
+        if self.freset:
+            raise StrictStop(f"FLASH: FCU command write while FRESETR.FRESET=1 (§24.3.10)")
+        if self.busy_until is not None:
+            return self._rom_fail(f"FCU command write {v:#x} while FRDY=0 ({self.rom_op} in progress): only P/E suspend "
+                                  "is accepted (Table 24.14); ILGLERR, the operation continues")
+        self.cmd_log.append((self.m.cpu.s.steps, self.m.cpu.s.pc, a, n, v)); self.cmd_t.append(self.m.now())
+        if (self.err or self.fastat_err) and not self.seq:
+            if n == 1 and (v & 0xFF) == 0x50:
+                if self.fastat_err == 0: self.err = 0              # §24.6.3 (10): ILGLERR stays while FASTAT bits set
+                else: self.err &= 0x40
+                self.fcmdr = (0x50 << 8) | (self.fcmdr >> 8); self.rom_mode = "status"
+                self.rom.event("status_clear", f"FSTATR0 now {self._fstatr0():#04x}")
+                return
+            return self._rom_fail(f"command {v:#x} in command-locked state (Table 24.15)")
+        self.seq.append((a, n, v))
+        s = self.seq
+        if s[0][1] != 1:
+            return self._rom_fail(f"first command cycle written as a {s[0][1]}-byte access ({v:#x}): Table 24.13 needs "
+                                  "a byte write (not modeled otherwise)")
+        c0 = s[0][2] & 0xFF
+        def accept(cmdr, mode="status"):
+            self.fcmdr = ((cmdr & 0xFF) << 8) | (self.fcmdr >> 8); self.seq = []; self.rom_mode = mode
+        if c0 == 0xFF: return accept(0xFF, "normal")
+        if c0 == 0x70: return accept(0x70, "status")
+        if c0 == 0x71:
+            if self.other.get(self.FMODR, 0) & 0x10:
+                raise StrictStop("FLASH: lock bit read 2 command: this unit's lock bits are unknown")
+            return accept(0x71, "lockbit")
+        if c0 in (0xB0, 0xD0):
+            raise StrictStop(f"FLASH: P/E {'suspend' if c0 == 0xB0 else 'resume'} command not modeled")
+        if c0 == 0x77:
+            raise StrictStop("FLASH: lock bit program command refused (writes this unit's lock bits; not modeled)")
+        if c0 == 0x50:                                             # status clear with no error latched
+            self.err = 0; return accept(0x50, "status")
+        if c0 == 0xE9: return self._rom_notify(s)
+        if c0 == 0xE8: return self._rom_program(s)
+        if c0 == 0x20: return self._rom_erase(s)
+        self.seq = []
+        return self._rom_fail(f"undefined FCU command code {c0:#04x} (illegal command error, Table 24.15)")
+    def _rom_ready_for_pe(self, what):
+        if not self.fw_loaded():
+            raise StrictStop(f"FLASH: {what} without the FCU firmware in FCU RAM (§24.6.3 (1))")
+        if self.notified is None:
+            raise StrictStop(f"FLASH: {what} without a peripheral clock A notification since the last FCU/MCU reset "
+                             "(§24.6.3 (5))")
+        pban, f_then = self.notified
+        f_now = self.f_pba()
+        if abs(pban * 1e6 - f_now) > 0.5e6 or f_then != f_now:
+            raise StrictStop(f"FLASH: {what} with the FCU notified of PBAN={pban} MHz but f(PBA)={f_now / 1e6:g} MHz "
+                             f"(notified at f(PBA)={f_then / 1e6:g} MHz). §24.3.15: a wrong value may corrupt the ROM")
+        if not (8e6 <= f_now <= 40e6):
+            raise StrictStop(f"FLASH: {what} with f(PBA)={f_now / 1e6:g} MHz outside 8-40 MHz (Table 30.25, SH72A0)")
+    def _rom_notify(self, s):
+        if len(s) < 6:
+            if len(s) == 2 and not (s[1][1] == 1 and s[1][2] & 0xFF == 0x03):
+                return self._rom_fail(f"clock notification second cycle {s[1]} != byte H'03")
+            if 3 <= len(s) <= 5 and not (s[-1][1] == 2 and s[-1][2] == 0x0F0F):
+                return self._rom_fail(f"clock notification cycle {len(s)} {s[-1]} != word H'0F0F")
+            return
+        if not (s[5][1] == 1 and s[5][2] & 0xFF == 0xD0):
+            return self._rom_fail(f"clock notification last cycle {s[5]} != byte H'D0")
+        pban = self.other.get(self.PBAN, 0) & 0xFF
+        f = self.f_pba()
+        if not (8 <= pban <= 40):
+            raise StrictStop(f"FLASH: clock notification with PBAN={pban}: SH72A0 allows 8-40 MHz (§24.6.3 (5), Table 30.25)")
+        if abs(pban * 1e6 - f) > 0.5e6:
+            raise StrictStop(f"FLASH: clock notification PBAN={pban} MHz but f(PBA)={f / 1e6:g} MHz (§24.3.15: the value "
+                             "must be the actual peripheral clock A frequency; a wrong value may corrupt ROM data)")
+        self.fcmdr = 0xE900 | (self.fcmdr >> 8); self.seq = []; self.rom_mode = "status"
+        self.rom_op = "clock notification"
+        d = self.rom.duration("notify", f_pba=f)
+        def done():
+            self.notified = (pban, f); self.rom_op = None
+            self.rom.event("notify_done", f"PBAN={pban}")
+        self.busy_until = self._t(d); self.on_done = done
+    def _rom_program(self, s):
+        if len(s) < 2: return
+        if len(s) == 2:
+            if not (s[1][1] == 1 and s[1][2] & 0xFF == 0x80):
+                return self._rom_fail(f"program second cycle {s[1]} != byte H'80 (Table 24.15)")
+            return
+        k = len(s) - 3                                             # data word index 0..127, or 128 = final cycle
+        wa = s[2][0]
+        if k == 0 and (wa & 0xFF):
+            raise StrictStop(f"FLASH: program start address {wa:#x} not on a 256-byte boundary (§24.6.3 (6)) - result not modeled")
+        if k < 128:
+            a, n, v = s[-1]
+            if n != 2:
+                return self._rom_fail(f"program data cycle {k + 3} written as a {n}-byte access (word required, §24.6.3 (6))")
+            if a != wa + 2 * k:
+                raise StrictStop(f"FLASH: program data word {k} written to {a:#x}, expected {wa + 2 * k:#x} (the pattern "
+                                 "Mazda's kernel uses at 0x9A54; other address patterns are not modeled)")
+            return
+        a, n, v = s[-1]
+        if not (n == 1 and v & 0xFF == 0xD0):
+            return self._rom_fail(f"program final cycle {s[-1]} != byte H'D0 (Table 24.15)")
+        addr = wa - 0x80800000
+        data = b"".join((x[2] & 0xFFFF).to_bytes(2, "big") for x in s[2:130])
+        self.seq = []
+        self._rom_ready_for_pe(f"program of {addr:#07x}")
+        blk = self.rom.block_of(addr)[0]
+        try:
+            ok = self.rom.lock_check(blk, self.fprotcn, "program")
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        if not ok:
+            return self._rom_fail(f"program of {addr:#07x} in a lock-bit protected block", 0x10, 0, 0x01)
+        try:
+            self.rom.begin("program", addr)
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        self.fcmdr = 0xE800 | (self.fcmdr >> 8); self.rom_mode = "status"; self.rom_op = f"program {addr:#07x}"
+        def done():
+            self.rom_op = None; self.rom.finish_program(addr, data)
+        self.busy_until = self._t(self.rom.duration("program")); self.on_done = done
+    def _rom_erase(self, s):
+        if len(s) < 2: return
+        a, n, v = s[1]
+        if not (n == 1 and v & 0xFF == 0xD0):
+            return self._rom_fail(f"block erase second cycle {s[1]} != byte H'D0 (Table 24.15)")
+        self._rom_check_addr(a, "block erase")
+        addr = a - 0x80800000
+        blk, size = self.rom.block_of(addr)
+        self.seq = []
+        self._rom_ready_for_pe(f"erase of block {blk:#07x}")
+        try:
+            ok = self.rom.lock_check(blk, self.fprotcn, "erase")
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        if not ok:
+            return self._rom_fail(f"erase of lock-bit protected block {blk:#07x}", 0x20, 0, 0x11)
+        try:
+            self.rom.begin("erase", addr)
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        self.fcmdr = 0xD020; self.rom_mode = "status"; self.rom_op = f"erase {blk:#07x}"
+        def done():
+            self.rom_op = None; self.rom.finish_erase(addr)
+        self.busy_until = self._t(self.rom.duration("erase", size)); self.on_done = done
 
 
 # ------------------------------------------------------------------------------------------------ CMT (§14)
@@ -1067,7 +1397,7 @@ class CANChannel(Device):
     CiRFCR, CiTFCR, CiTCR, CiECSR (§20.4.1). Mailboxes CiMBj (H'000-H'3FF), masks CiMKR0-9 (H'400-41F, 430/434),
     CiFIDCR0/1 (420/424), CiMKIVLR0/1 (438/428), CiMIER0/1 (43C/42C) are storage. After reset: sleep + reset (H'0500).
 
-    M4 reception (normal mailbox mode only, §20.7 / §20.8.1 / Table 20.17):
+    M4 reception (normal mailboxes, §20.7 / §20.8.1 / Table 20.17):
       * a frame is offered at its end-of-frame time (host inject_rx) in CAN operation mode (not sleep);
       * receive mailboxes: j<32 with RECREQ=1; j>=32 with TRMREQ=0, RECREQ=1; one-shot mailboxes receive once;
       * IDFM: standard-only / extended-only / mixed (mailbox IDE must equal the frame's); RTR must match;
@@ -1102,11 +1432,12 @@ class CANChannel(Device):
     def claims(self, a, n):
         return self.base <= a < self.base + 0x800
     # ---- helpers
-    def _m32(self, o):
+    def _m32(self, o, required=4):
         v = 0
         for k in range(4):
-            if (o + k) not in self.mem: raise StrictStop(f"CAN{self.i}: reception needs never-written byte {self.base + o + k:#x}")
-            v = (v << 8) | self.mem[o + k]
+            if k < required and (o + k) not in self.mem:
+                raise StrictStop(f"CAN{self.i}: reception needs never-written byte {self.base + o + k:#x}")
+            v = (v << 8) | self.mem.get(o + k, 0)
         return v
     def _bit32(self, o_lo, o_hi, j):
         return (self._m32(o_lo if j < 32 else o_hi) >> (j & 31)) & 1
@@ -1154,21 +1485,25 @@ class CANChannel(Device):
         key = (ident, ext)
         self.rx_log[key] += 1
         if self.mode != "operation" or self.slp: self.rx_dropped[key] += 1; return None
-        if self.ctlr & 1: raise StrictStop(f"CAN{self.i} FIFO mailbox mode reception not modeled")
+        fifo_mode = self.ctlr & 1
+        if fifo_mode and self.regs[0x548] & 1:
+            raise StrictStop(f"CAN{self.i} receive FIFO not modeled")
         idfm = (self.ctlr >> 1) & 3
         if idfm == 3: raise StrictStop(f"CAN{self.i} IDFM=11 (do not use)")
         if (idfm == 0 and ext) or (idfm == 1 and not ext): self.rx_unmatched[key] += 1; return None
         fid = (ident & 0x1FFFFFFF) if ext else ((ident & 0x7FF) << 18)
         base_mask = 0x1FFFFFFF if ext else 0x1FFC0000
-        for j in range(64):
+        # FIFO mode reserves MB56–63. Normal mailboxes still receive with RFCR.RFE cleared.
+        for j in range(56 if fifo_mode else 64):
             ctl = self.mctl[j]
             if j < 32:
                 if not (ctl & 0x40): continue
             elif (ctl & 0xC0) != 0x40: continue
             if j in self.oneshot_done: continue
-            mb = self._m32(16 * j)
+            mb = self._m32(16 * j, required=2)  # IDE, RTR and SID are all in the high halfword
             if idfm == 2 and ((mb >> 31) & 1) != int(ext): continue
             if ((mb >> 30) & 1) != int(rtr): continue
+            if ext: mb = self._m32(16 * j)
             cm = base_mask
             if not self._bit32(0x438, 0x428, j): cm &= self._m32(self._mkr_off(j))
             if (fid ^ mb) & cm: continue
@@ -1207,10 +1542,11 @@ class CANChannel(Device):
         return v
     def read(self, a, n):
         o = a - self.base
-        if o == 0x540: return self.ctlr if n == 2 else self.ctlr >> 8          # byte access (BSET.B on CTLR high byte:
-        if o == 0x541 and n == 1: return self.ctlr & 0xFF                        #  THR/TJB, Mazda SH72A0 app), as periph_core.c
-        if o == 0x542: return self._str() if n == 2 else self._str() >> 8
-        if o == 0x543 and n == 1: return self._str() & 0xFF
+        if 0x540 <= o <= 0x543:
+            value = self.ctlr if o < 0x542 else self._str()
+            if n == 1:
+                return (value >> (0 if o & 1 else 8)) & 0xFF
+            return value
         if o == 0x554 and n == 2: return self.tsr(self.m.now())
         if 0x500 <= o < 0x540:
             return int.from_bytes(self.mctl[o - 0x500:o - 0x500 + n], "big")
@@ -1226,8 +1562,12 @@ class CANChannel(Device):
         raise StrictStop(f"CAN{self.i} read {a:#x} size {n} not modeled")
     def write(self, a, n, v):
         o = a - self.base
-        if o in (0x540, 0x541) and n == 1:                                       # byte write to CTLR -> merge into the word
-            v = ((v & 0xFF) << 8) | (self.ctlr & 0xFF) if o == 0x540 else (self.ctlr & 0xFF00) | (v & 0xFF); o = 0x540
+        # Byte accesses bypass the generic register splitter because CAN claims the whole channel range.
+        if n == 1 and o == 0x540:
+            v = ((v & 0xFF) << 8) | (self.ctlr & 0xFF)
+        elif n == 1 and o == 0x541:
+            v = (self.ctlr & 0xFF00) | (v & 0xFF)
+            o = 0x540
         if o == 0x540:
             canm, slpm = (v >> 8) & 3, (v >> 10) & 1
             self.ctlr = v & 0x3FFF & ~0x2020                 # RBOC/TSRC read as 0
@@ -1242,7 +1582,7 @@ class CANChannel(Device):
             if v & 0x20: self.ts_origin = self.m.now()       # TSRC: time stamp counter reset (§20.3.1)
             self.m.note(f"CAN{self.i} CTLR={v:#06x} -> mode {self.mode}{' (sleep)' if self.slp else ''}")
             return
-        if o == 0x542: return
+        if o in (0x542, 0x543): return
         if 0x500 <= o < 0x540:
             # §20.3.8: TRMREQ b7 / RECREQ b6 / ONESHOT b4 are R/W; TRMABT|MSGLOST b2 and SENTDATA|NEWDATA b0 are
             # write-0-to-clear (writing 1 has no effect); TRMACTIVE|INVALDATA b1 is read-only.
@@ -1335,14 +1675,13 @@ class Ports(Device):
             v |= lvl << bit
         return v
     def fast_spec(self, a, n, r):
-        """M4: PGR is constant until the SBI0 master's next frame-line event (PG01) or the next possible TIOC0A level
+        """M4: PGR is constant until the SBI0 master's next frame-line event or the next possible TIOC0A level
         change (PG10), or a write."""
         k, f = self.by_addr[a]
         if f != "r" or k != "G": return None
         now = self.m.now(); exp = []
-        if ("G", 1) in self.dynamic:
-            t = self.m.sbi[0]._master_next()
-            if t is not None: exp.append(t)
+        t = self.m.sbi[0]._master_next()
+        if t is not None: exp.append(t)
         mtu = self.m.mtu; c0 = mtu.ch[0]
         if c0.running and (self.dr["G"] >> 10) & 1 and self._pin_fn("G", 10) == 0x12:
             tl = c0.tick_len(); P = c0.gr["D"] + 1; g = c0.gr["A"]; last = mtu._last_clear(now)
@@ -1358,21 +1697,32 @@ class Ports(Device):
 
 # ------------------------------------------------------------------------------------------------ SBI (§18)
 PLACEHOLDERS["SBI_MASTER"] = (None, "SBI0 runs as SPI SLAVE (SB0CR0.MSTR=0); serial transfers are clocked by an external "
-                                    "master (unknown device/protocol). Optional placeholder master (Machine(spi_master=True)): "
-                                    "frames of 28 words (= DMA4 receive count H'38 / 2) every SPI_FRAME_PERIOD, one word "
-                                    "per SPI_WORD_TIME while the slave shift register holds data; MISO words replay the "
-                                    "28-word receive buffer H'FFF88880 captured in the live SRAM dump (one real frame). "
+                                    "master (unknown device/protocol). The placeholder clocks a frame every SPI_FRAME_PERIOD, "
+                                    "one word per SPI_WORD_TIME. The default frame has 28 words from the SRAM dump at H'FFF88880 "
+                                    "and signals ready on PG01. Boot profiles can supply their own frame and ready pin. "
                                     "With spi_master=False no slave transfer ever completes.")
 SPI_FRAME_PERIOD = 1e-3      # placeholder (s)
 SPI_WORD_TIME = 2e-6         # placeholder (s)
-SPI_LEAD = 50e-6             # placeholder (s): PG01 rise -> first clocked word
-SPI_TRAIL = 5e-6             # placeholder (s): last word -> PG01 fall
+SPI_LEAD = 50e-6             # placeholder (s): frame line rise -> first clocked word
+SPI_TRAIL = 5e-6             # placeholder (s): last word -> frame completion callback
 
 
 def live_spi_frame():
-    p = os.path.expanduser("~/eps_dumps/eps_sram_20260601_194424.bin")
-    d = open(p, "rb").read()[0x8880:0x8880 + 56]
+    p = os.environ.get("SH2A_SRAM_DUMP")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        import sys; print("note: SH2A_SRAM_DUMP not set -> SPI partner frame is all zeros (placeholder)", file=sys.stderr); d = bytes(56)
+    else:
+        d = open(os.path.expanduser(p), "rb").read()[0x8880:0x8880 + 56]
     return [int.from_bytes(d[k:k + 2], "big") for k in range(0, 56, 2)]
+
+
+def _spi_master_state(frame):
+    data = live_spi_frame() if frame is None else list(frame)
+    if not 1 <= len(data) <= 64:
+        raise ValueError("SBI0 peer frame must contain 1 to 64 words")
+    return {"data": data, "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
+            "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS),
+            "word": int(SPI_WORD_TIME * F_SYS), "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
 
 
 class SBI(Device):
@@ -1404,11 +1754,9 @@ class SBI(Device):
             self.shift = self.txbuf; self.txbuf = None; self.sptef = 1
             self.tx_words.append(self.shift)
             self.tx_cond = False                    # SPTEF 0 -> 1: a new transmit-buffer-empty request (§18.3.7 (2))
-    # ---- optional placeholder external master (slave-mode clocking) + its PG01 frame line
-    # Frame cycle (all times placeholders): PG01 rises at frame_start; words are clocked from frame_start+lead, one per
-    # `word` while the slave shift register holds data; after 28 words PG01 falls `trail` later; next frame one
-    # `period` after the previous start. The app's code fixes the PG01 polarity: init waits for PG01=1 (3 reads,
-    # 0x4D9BE) before arming SBI0/DMA4/DMA5; the DMA4-complete ISR (vector 106 -> 0x4DAB2) waits for PG01=0 (3 reads).
+    # ---- optional placeholder external master (slave-mode clocking) and frame line
+    # The line rises at frame_start, stays high through the lead-in and falls as the last word is clocked.
+    # The timing constants are placeholders. Clarity uses PG01 (high wait at 0x4D9BE, low wait at 0x4DAB2).
     master = None
     def _master_next(self):
         ms = self.master
@@ -1549,11 +1897,11 @@ class WDT(Device):
 # ECU left in RAM in the live SRAM dump: the firmware's own raw-snapshot routines FUN_35070 / FUN_350AA copy
 # AD0DR0-4, AD1DR31, AD1DR4, AD1DR5 to H'FFF80040.. and AD1DR16, AD1DR17, AD1DR24, AD1DR28, AD1DR30, AD0DR5 to
 # H'FFF80050.. (left-aligned format, AD0CEX/AD1CEX.ADRFMT=0).
-ADC_LIVE = {
-    ("AD0", 0): 0x7E70, ("AD0", 1): 0x7EB0, ("AD0", 2): 0x80E0, ("AD0", 3): 0x9010, ("AD0", 4): 0x8010, ("AD0", 5): 0x8140,
-    ("AD1", 31): 0x8D00, ("AD1", 4): 0x7BC0, ("AD1", 5): 0x7E40, ("AD1", 16): 0x7C40, ("AD1", 17): 0xD1C0,
-    ("AD1", 24): 0x8D00, ("AD1", 28): 0xFFC0, ("AD1", 30): 0x6680,
-}
+ADC_LIVE = {k: 0x8000 for k in [("AD0", c) for c in range(6)] + [("AD1", c) for c in (31, 4, 5, 16, 17, 24, 28, 30)]}   # mid-scale defaults
+_p = os.environ.get("SH2A_ADC_LIVE")       # your own car's values: JSON {"AD0:0": 32368, "AD1:16": 31808, ...}
+if _p:
+    for _k, _v in json.load(open(os.path.expanduser(_p))).items():
+        _u, _c = _k.split(":"); ADC_LIVE[(_u, int(_c))] = int(_v)
 PLACEHOLDERS["ADC_VALUES"] = (None, "A/D results are constants taken from the live SRAM raw-ADC snapshot (H'FFF80040-5F); "
                                     "channels not in the snapshot convert to mid-scale (AD0 H'8000 / AD1 H'8000) and are "
                                     "listed as unknown.")
@@ -1876,7 +2224,7 @@ class Machine:
         if cls is Machine and C_PERIPH: return super().__new__(CMachine)
         return super().__new__(cls)
     def _push_clock(self): pass
-    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False):
+    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False, *, sbi0_frame=None, sbi0_ready_bit=1):
         self.cpu = cpu
         self.regdb = load_regdb()
         self.names = names or {}
@@ -1901,10 +2249,8 @@ class Machine:
         self.adcs = [ADC(self, 0), ADC(self, 1)]
         self.motor = Motor(self); self.mtu.motor = self.motor; self.supply = Supply(self)
         if spi_master:
-            self.sbi[0].master = {"data": live_spi_frame(), "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
-                                  "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS), "word": int(SPI_WORD_TIME * F_SYS),
-                                  "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
-            self.ports.dynamic[("G", 1)] = self.sbi[0].pg01
+            self.sbi[0].master = _spi_master_state(sbi0_frame)
+            self.ports.dynamic[("G", sbi0_ready_bit)] = self.sbi[0].pg01
         self.can = [CANChannel(self, i) for i in range(6)]
         self.devices = [self.clock, self.intc, self.mtu, self.dmac, self.fcu, self.cmt, self.wdt] + self.sbi + self.adcs + self.can
         self.range_devs = [self.intc] + self.can          # devices that also own addresses absent from the register tables
@@ -2086,8 +2432,9 @@ for _fn, _args, _res in [
         ("pm_set_pycb", [_vp, PYCB], None), ("pm_port_def", [_vp, _u32, _u32, _u32, _int], None),
         ("pm_pin", [_vp, _int, _int, _int, _i64], None), ("pm_pin_input", [_vp, _int, _int, _i64], None),
         ("pm_set_wdt", [_vp, _int, _i64], None), ("pm_set_max", [_vp, _int, _i64], None),
+        ("pm_sci_reply", [_vp, _int, _P(_C.c_uint8), _int], _int),
         ("pm_master_setup", [_vp, _int, _i64, _i64, _i64, _i64, _i64], None),
-        ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
+        ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_wait", [_vp, _int, _int, _u32, _int], None), ("pm_port_latch", [_vp, _u32, _int], _u32), ("pm_motor_enaddr", [_vp, _u32], None), ("pm_tjb_adcsync", [_vp, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
         ("pm_sens_setup", [_vp, _P(_dbl), _P(_dbl), _int, _P(_dbl), _P(_dbl), _int], None),
         ("pm_sens_params", [_vp, _dbl, _dbl, _dbl, _dbl, _int, _dbl, _dbl, _dbl, _dbl, _int, _int], None),
         ("pm_sens_nres", [_vp], _u64), ("pm_sens_set_nres", [_vp, _u64], None),
@@ -2290,7 +2637,7 @@ class _CSupply:
 
 class CMachine(Machine):
     c_periph = True
-    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False):
+    def __init__(self, cpu, names=None, log_cap=200000, spi_master=False, *, sbi0_frame=None, sbi0_ready_bit=1):
         self.cpu = cpu; self._p = cpu._p
         self.regdb = load_regdb()
         self.names = names or {}
@@ -2364,18 +2711,22 @@ class CMachine(Machine):
         self._push_clock()
         self._pycb = PYCB(self._pycb_fn); _L.pm_set_pycb(self._p, self._pycb)
         if spi_master:
-            ms = self.sbi[0].master = {"data": live_spi_frame(), "k": 0, "frames": 0, "words": 0, "frame_start": 0, "last": 0,
-                                       "phase": "idle", "underruns": 0, "ignored": 0, "period": int(SPI_FRAME_PERIOD * F_SYS),
-                                       "word": int(SPI_WORD_TIME * F_SYS), "lead": int(SPI_LEAD * F_SYS), "trail": int(SPI_TRAIL * F_SYS)}
+            ms = self.sbi[0].master = _spi_master_state(sbi0_frame)
             _L.pm_master_setup(self._p, 0, ms["period"], ms["word"], ms["lead"], ms["trail"], ms["frame_start"])
             self._push_master()
-            self.ports.dynamic[("G", 1)] = self.sbi[0].pg01
+            self.ports.dynamic[("G", sbi0_ready_bit)] = self.sbi[0].pg01
         self._sens = None
         cpu.set_periph(self)
         cpu.irq_stop(1)
         self.fast_enabled = False; self.fast_regs = {}; self._fast_ck = None
         self.max_sys = None
         self._push_wdt()
+
+    def set_sci_reply(self, channel, data):
+        """Replay one captured receive byte for each transmitted byte in a synchronous exchange."""
+        reply = (_C.c_uint8 * len(data)).from_buffer_copy(data)
+        if _L.pm_sci_reply(self._p, channel, reply, len(reply)) != 0:
+            raise ValueError("SCI replay requires a channel from 0 to 3 and a reply of 1 to 64 bytes")
 
     # ---- C plumbing
     def _c_call(self, fn, *args):

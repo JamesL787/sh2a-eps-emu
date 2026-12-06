@@ -12,7 +12,7 @@ _l = C.CDLL(LIB)
 
 STATUS = {0: "ok", 1: "stop_pc", 2: "maxsteps", 3: "unmapped", 4: "romwrite", 5: "illegal", 6: "slot_illegal",
           7: "unverified", 8: "div_exception", 9: "sleep", 10: "hoststop", 11: "trap", 12: "misaligned",
-          13: "cycle_limit", 14: "irq_accepted", 15: "sleep_idle"}
+          13: "cycle_limit", 14: "irq_accepted", 15: "sleep_idle", 16: "blocked"}
 
 
 class State(C.Structure):
@@ -57,6 +57,7 @@ for fn, args, res in [("sh2a_free", [C.c_void_p], None),
                       ("sh2a_set_cov", [C.c_void_p, C.c_void_p, C.c_uint32], None),
                       ("sh2a_set_stress", [C.c_void_p, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32], None),
                       ("sh2a_trace", [C.c_void_p, C.c_void_p, C.c_uint32], None), ("sh2a_trace_n", [C.c_void_p], C.c_uint32),
+                      ("sh2a_set_block", [C.c_void_p, C.c_uint32, C.c_uint32, C.c_char_p], None),
                       ("sh2a_sp_track", [C.c_void_p, C.c_uint32], None), ("sh2a_sp_min", [C.c_void_p, C.POINTER(C.c_uint32)], C.c_uint32)]:
     f = getattr(_l, fn); f.argtypes = args; f.restype = res
 
@@ -131,6 +132,10 @@ class CPU:
         self._cov = (C.c_uint8 * (size // 2))(); _l.sh2a_set_cov(self._p, self._cov, size // 2); return self._cov
     def set_free_call(self, ret): _l.sh2a_set_free_call(self._p, ret)    # MODESW: zero-cycle callee window (proof only)
     def set_free(self, i, lo, hi): _l.sh2a_set_free(self._p, i, lo, hi)   # MODESW: zero-cycle PC range (proof only)
+    def set_block(self, lo, hi, why=""):
+        """FLASH: CPU accesses to [lo, hi) fault with status 'blocked' (lo >= hi disarms). Host reads/writes through
+        read()/write() fault the same way (they return 0xDEADBEEF / nonzero)."""
+        _l.sh2a_set_block(self._p, lo, hi, why.encode()[:63])
     def wwatch(self, lo, hi, cap=4096): _l.sh2a_set_wwatch(self._p, lo, hi, cap)
     def wwatch_log(self):
         n = _l.sh2a_wwatch_n(self._p); p = _l.sh2a_wwatch_ptr(self._p)

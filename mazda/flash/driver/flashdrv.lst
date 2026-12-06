@@ -1,0 +1,1114 @@
+; flashdrv.lst  base 0xfff80000  size 0x800 (2048 bytes)  defines GUARD=0 DIAG=0 PIM=0  sha256 cabd6ea99e61190171e4c219c5f1c35d241284c700788b57010a71730ab6073f
+; addr      bytes      disassembly (from bytes)                         | source line
+
+FFF80000  01005022   (data)                                           |   20: hdr:    .byte   0x01, 0x00, 0x50, 0x22          ; boot checks [0]==01, [2]==50, [3]==22 (0x3BF4..0x3C0A)
+FFF80004  FFF80024   (data)                                           |   21: .long   ent_init                        ; +0x04 init(param)    called by 31 01 03 01 (0x3C24)
+FFF80008  FFF8002A   (data)                                           |   22: .long   ent_deinit                      ; +0x08 deinit(param)  called by 10 02 when ready (0x3C4A)
+FFF8000C  FFF80030   (data)                                           |   23: .long   ent_erase                       ; +0x0C erase(param)   called per block by 0x28B6 via 0x3CF2
+FFF80010  FFF80036   (data)                                           |   24: .long   ent_write                       ; +0x10 write(param)   called per 0x100 page by 0x3CC4
+FFF80014  5A504644   (data)                                           |   32: .long   0x5A504644                      ; +0x14 'ZPFD' marker: production (not used by the boot)
+FFF80018  00010200   (data)                                           |   34: .long   0x00010200                      ; +0x18 driver version 1.2 (review L1 L3 M1 M3; manual review G2 G4 G7)
+FFF8001C  00000800   (data)                                           |   36: .long   blob_end - hdr                  ; +0x1C size in bytes
+FFF80020  DB67CA18   (data)                                           |   38: .long   0                               ; +0x20 patched by build.py: sum of all longs == 0 mod 2^32
+FFF80024  E101       mov #1,r1                                        |  103: mov     #1, r1
+FFF80026  A007       bra 0xfff80038                                   |  104: bra     common
+FFF80028  0009       nop                                              |  105: nop
+FFF8002A  E102       mov #2,r1                                        |  107: mov     #2, r1
+FFF8002C  A004       bra 0xfff80038                                   |  108: bra     common
+FFF8002E  0009       nop                                              |  109: nop
+FFF80030  E103       mov #3,r1                                        |  111: mov     #3, r1
+FFF80032  A001       bra 0xfff80038                                   |  112: bra     common
+FFF80034  0009       nop                                              |  113: nop
+FFF80036  E104       mov #4,r1                                        |  115: mov     #4, r1                          ; falls through into common
+FFF80038  2F86       mov.l r8,@-r15                                   |  118: mov.l   r8, @-r15
+FFF8003A  2F96       mov.l r9,@-r15                                   |  119: mov.l   r9, @-r15
+FFF8003C  2FA6       mov.l r10,@-r15                                  |  120: mov.l   r10, @-r15
+FFF8003E  2FB6       mov.l r11,@-r15                                  |  121: mov.l   r11, @-r15
+FFF80040  2FC6       mov.l r12,@-r15                                  |  122: mov.l   r12, @-r15
+FFF80042  2FD6       mov.l r13,@-r15                                  |  123: mov.l   r13, @-r15
+FFF80044  2FE6       mov.l r14,@-r15                                  |  124: mov.l   r14, @-r15
+FFF80046  4F22       sts.l pr,@-r15                                   |  125: sts.l   pr, @-r15
+FFF80048  0202       stc sr,r2                                        |  126: stc     sr, r2
+FFF8004A  2F26       mov.l r2,@-r15                                   |  127: mov.l   r2, @-r15                       ; caller's SR
+FFF8004C  0322       stc vbr,r3                                       |  128: stc     vbr, r3
+FFF8004E  2F36       mov.l r3,@-r15                                   |  129: mov.l   r3, @-r15                       ; caller's VBR (the boot never sets it: 0 = vectors in ROM)
+FFF80050  6023       mov r2,r0                                        |  130: mov     r2, r0
+FFF80052  CBF0       or #0xf0,r0                                      |  131: or      #0xF0, r0                       ; I3..I0 = 15 (boot already runs masked; defensive)
+FFF80054  400E       ldc r0,sr                                        |  132: ldc     r0, sr
+FFF80056  D31A       mov.l @(0xfff800c0),r3 ; =0xfff807bc             |  133: mov.l   cm_VBR, r3
+FFF80058  432E       ldc r3,vbr                                       |  134: ldc     r3, vbr                         ; RAM vectors for the whole call (manual review G2, p.979)
+FFF8005A  6E43       mov r4,r14                                       |  135: mov     r4, r14                         ; r14 = param block for the whole call
+FFF8005C  6D13       mov r1,r13                                       |  136: mov     r1, r13                         ; r13 = entry number (fw_note clobbers r0/r1)
+FFF8005E  B263       bsr 0xfff80528                                   |  137: bsr     fw_note                         ; FSTATR1 errors left by anything before this call
+FFF80060  0009       nop                                              |  138: nop
+FFF80062  2008       tst r0,r0                                        |  139: tst     r0, r0
+FFF80064  8B1B       bf 0xfff8009e                                    |  140: bf      c_fw                            ; FCU firmware error seen in this session: refuse, touch nothing
+FFF80066  60D3       mov r13,r0                                       |  141: mov     r13, r0
+FFF80068  8801       cmp/eq #1,r0                                     |  142: cmp/eq  #1, r0
+FFF8006A  8905       bt 0xfff80078                                    |  143: bt      c_init
+FFF8006C  8802       cmp/eq #2,r0                                     |  144: cmp/eq  #2, r0
+FFF8006E  8907       bt 0xfff80080                                    |  145: bt      c_deinit
+FFF80070  8803       cmp/eq #3,r0                                     |  146: cmp/eq  #3, r0
+FFF80072  8909       bt 0xfff80088                                    |  147: bt      c_erase
+FFF80074  A00C       bra 0xfff80090                                   |  148: bra     c_write                         ; r1 == 4 (only remaining entry)
+FFF80076  0009       nop                                              |  149: nop
+FFF80078  B026       bsr 0xfff800c8                                   |  151: bsr     op_init
+FFF8007A  0009       nop                                              |  152: nop
+FFF8007C  A00A       bra 0xfff80094                                   |  153: bra     c_done
+FFF8007E  0009       nop                                              |  154: nop
+FFF80080  B047       bsr 0xfff80112                                   |  156: bsr     op_deinit
+FFF80082  0009       nop                                              |  157: nop
+FFF80084  A006       bra 0xfff80094                                   |  158: bra     c_done
+FFF80086  0009       nop                                              |  159: nop
+FFF80088  B058       bsr 0xfff8013c                                   |  162: bsr     op_erase
+FFF8008A  0009       nop                                              |  163: nop
+FFF8008C  A002       bra 0xfff80094                                   |  164: bra     c_done
+FFF8008E  0009       nop                                              |  165: nop
+FFF80090  B09C       bsr 0xfff801cc                                   |  169: bsr     op_write
+FFF80092  0009       nop                                              |  170: nop
+FFF80094  6D03       mov r0,r13                                       |  175: mov     r0, r13
+FFF80096  B247       bsr 0xfff80528                                   |  176: bsr     fw_note                         ; FSTATR1 after the operation, before anything else can reset it
+FFF80098  0009       nop                                              |  177: nop
+FFF8009A  2008       tst r0,r0                                        |  178: tst     r0, r0
+FFF8009C  8900       bt 0xfff800a0                                    |  179: bt      c_store
+FFF8009E  DD09       mov.l @(0xfff800c4),r13 ; =0x00003009            |  181: mov.l   cm_E_FCU_FW, r13
+FFF800A0  60D3       mov r13,r0                                       |  183: mov     r13, r0
+FFF800A2  81E2       mov.w r0,@(4,r14)                                |  184: mov.w   r0, @(4,r14)                    ; param+4: u16 error code, read by the boot (0x3C2E/3CDA/3CFA)
+FFF800A4  62F6       mov.l @r15+,r2                                   |  185: mov.l   @r15+, r2
+FFF800A6  422E       ldc r2,vbr                                       |  186: ldc     r2, vbr                         ; restore caller's VBR on every return path
+FFF800A8  62F6       mov.l @r15+,r2                                   |  187: mov.l   @r15+, r2
+FFF800AA  420E       ldc r2,sr                                        |  188: ldc     r2, sr                          ; restore caller's SR
+FFF800AC  4F26       lds.l @r15+,pr                                   |  189: lds.l   @r15+, pr
+FFF800AE  6EF6       mov.l @r15+,r14                                  |  190: mov.l   @r15+, r14
+FFF800B0  6DF6       mov.l @r15+,r13                                  |  191: mov.l   @r15+, r13
+FFF800B2  6CF6       mov.l @r15+,r12                                  |  192: mov.l   @r15+, r12
+FFF800B4  6BF6       mov.l @r15+,r11                                  |  193: mov.l   @r15+, r11
+FFF800B6  6AF6       mov.l @r15+,r10                                  |  194: mov.l   @r15+, r10
+FFF800B8  69F6       mov.l @r15+,r9                                   |  195: mov.l   @r15+, r9
+FFF800BA  68F6       mov.l @r15+,r8                                   |  196: mov.l   @r15+, r8
+FFF800BC  000B       rts                                              |  197: rts                                     ; r0 = error code as well
+FFF800BE  0009       nop                                              |  198: nop
+FFF800C0  FFF807BC   (data)                                           |  200: cm_VBR:         .long   vec_tab - 16            ; vector n at VBR + 4n: vec_tab holds vectors 4..16
+FFF800C4  00003009   (data)                                           |  201: cm_E_FCU_FW:    .long   E_FCU_FW
+FFF800C8  4F22       sts.l pr,@-r15                                   |  213: sts.l   pr, @-r15
+FFF800CA  B133       bsr 0xfff80334                                   |  214: bsr     chk_selfsum
+FFF800CC  0009       nop                                              |  215: nop
+FFF800CE  2008       tst r0,r0                                        |  216: tst     r0, r0
+FFF800D0  8B1C       bf 0xfff8010c                                    |  217: bf      oi_ret
+FFF800D2  B171       bsr 0xfff803b8                                   |  222: bsr     chk_cb_ptr
+FFF800D4  0009       nop                                              |  223: nop
+FFF800D6  2008       tst r0,r0                                        |  224: tst     r0, r0
+FFF800D8  8B18       bf 0xfff8010c                                    |  225: bf      oi_ret
+FFF800DA  B1A7       bsr 0xfff8042c                                   |  230: bsr     chk_fcu_idle                    ; also guarantees FENTRYR == 0 before the ROM reads below
+FFF800DC  0009       nop                                              |  231: nop
+FFF800DE  2008       tst r0,r0                                        |  232: tst     r0, r0
+FFF800E0  8B14       bf 0xfff8010c                                    |  233: bf      oi_ret
+FFF800E2  B13B       bsr 0xfff8035c                                   |  242: bsr     chk_ramcopy
+FFF800E4  0009       nop                                              |  243: nop
+FFF800E6  2008       tst r0,r0                                        |  244: tst     r0, r0
+FFF800E8  8B10       bf 0xfff8010c                                    |  245: bf      oi_ret
+FFF800EA  B171       bsr 0xfff803d0                                   |  250: bsr     chk_clock
+FFF800EC  0009       nop                                              |  251: nop
+FFF800EE  2008       tst r0,r0                                        |  252: tst     r0, r0
+FFF800F0  8B0C       bf 0xfff8010c                                    |  253: bf      oi_ret
+FFF800F2  B17D       bsr 0xfff803f0                                   |  258: bsr     chk_cmt1
+FFF800F4  0009       nop                                              |  259: nop
+FFF800F6  2008       tst r0,r0                                        |  260: tst     r0, r0
+FFF800F8  8B08       bf 0xfff8010c                                    |  261: bf      oi_ret
+FFF800FA  DC0F       mov.l @(0xfff80138),r12 ; =0x80810000            |  266: mov.l   oi_PROBE_PE, r12                ; RA used for the probe: alias of 0x10000 (in the window)
+FFF800FC  B1BA       bsr 0xfff80474                                   |  267: bsr     pe_enter_notify                 ; (DIAG == 7: entry only, no notification)
+FFF800FE  0009       nop                                              |  268: nop
+FFF80100  6803       mov r0,r8                                        |  269: mov     r0, r8
+FFF80102  B228       bsr 0xfff80556                                   |  270: bsr     pe_leave                        ; always leave P/E mode, whatever enter returned
+FFF80104  0009       nop                                              |  271: nop
+FFF80106  2888       tst r8,r8                                        |  272: tst     r8, r8
+FFF80108  8900       bt 0xfff8010c                                    |  287: bt      oi_ret                          ; enter ok -> return exit status
+FFF8010A  6083       mov r8,r0                                        |  289: mov     r8, r0                          ; first error wins
+FFF8010C  4F26       lds.l @r15+,pr                                   |  297: lds.l   @r15+, pr
+FFF8010E  000B       rts                                              |  298: rts
+FFF80110  0009       nop                                              |  299: nop
+FFF80112  4F22       sts.l pr,@-r15                                   |  304: sts.l   pr, @-r15
+FFF80114  B150       bsr 0xfff803b8                                   |  305: bsr     chk_cb_ptr
+FFF80116  0009       nop                                              |  306: nop
+FFF80118  2008       tst r0,r0                                        |  307: tst     r0, r0
+FFF8011A  8B07       bf 0xfff8012c                                    |  308: bf      od_ret
+FFF8011C  D105       mov.l @(0xfff80134),r1 ; =0xffffa902             |  309: mov.l   od_FENTRYR, r1
+FFF8011E  6011       mov.w @r1,r0                                     |  310: mov.w   @r1, r0
+FFF80120  600D       extu.w r0,r0                                     |  311: extu.w  r0, r0
+FFF80122  2008       tst r0,r0                                        |  312: tst     r0, r0
+FFF80124  8902       bt 0xfff8012c                                    |  313: bt      od_ret                          ; already read mode -> 0
+FFF80126  DC04       mov.l @(0xfff80138),r12 ; =0x80810000            |  314: mov.l   oi_PROBE_PE, r12
+FFF80128  B215       bsr 0xfff80556                                   |  315: bsr     pe_leave
+FFF8012A  0009       nop                                              |  316: nop
+FFF8012C  4F26       lds.l @r15+,pr                                   |  318: lds.l   @r15+, pr
+FFF8012E  000B       rts                                              |  319: rts
+FFF80130  0009       nop                                              |  320: nop
+FFF80132  0000       (pad)                                            |  321: .align  4
+FFF80134  FFFFA902   (data)                                           |  322: od_FENTRYR:     .long   0xFFFFA902
+FFF80138  80810000   (data)                                           |  323: oi_PROBE_PE:    .long   0x00010000 + PE_OFFSET  ; RA for init's probe and deinit: alias of 0x10000
+FFF8013C  58E2       mov.l @(8,r14),r8                                |  330: mov.l   @(8,r14), r8                    ; r8 = address
+FFF8013E  59E3       mov.l @(12,r14),r9                               |  331: mov.l   @(12,r14), r9                   ; r9 = length
+FFF80140  4F22       sts.l pr,@-r15                                   |  333: sts.l   pr, @-r15
+FFF80142  B139       bsr 0xfff803b8                                   |  334: bsr     chk_cb_ptr
+FFF80144  0009       nop                                              |  335: nop
+FFF80146  2008       tst r0,r0                                        |  336: tst     r0, r0
+FFF80148  8B32       bf 0xfff801b0                                    |  337: bf      oe_ret
+FFF8014A  6483       mov r8,r4                                        |  338: mov     r8, r4
+FFF8014C  6593       mov r9,r5                                        |  339: mov     r9, r5
+FFF8014E  B0CD       bsr 0xfff802ec                                   |  340: bsr     chk_range
+FFF80150  0009       nop                                              |  341: nop
+FFF80152  2008       tst r0,r0                                        |  342: tst     r0, r0
+FFF80154  8B2C       bf 0xfff801b0                                    |  343: bf      oe_ret
+FFF80156  D119       mov.l @(0xfff801bc),r1 ; =0x00010000             |  345: mov.l   oe_BLK64K, r1                   ; 0x10000: 64 KB block size and the EB08 boundary
+FFF80158  3812       cmp/hs r1,r8                                     |  346: cmp/hs  r1, r8                          ; T = addr >= 0x10000
+FFF8015A  DA17       mov.l @(0xfff801b8),r10 ; =0x00002000            |  347: mov.l   oe_BLK8K, r10
+FFF8015C  8B00       bf 0xfff80160                                    |  348: bf      oe_have_size
+FFF8015E  6A13       mov r1,r10                                       |  349: mov     r1, r10
+FFF80160  D060       mov.l @(0xfff802e4),r0 ; =0x00002003             |  351: mov.l   pf_E_ALIGN, r0
+FFF80162  39A0       cmp/eq r10,r9                                    |  352: cmp/eq  r10, r9                         ; length must be exactly one block
+FFF80164  8B24       bf 0xfff801b0                                    |  353: bf      oe_ret
+FFF80166  61A3       mov r10,r1                                       |  354: mov     r10, r1
+FFF80168  71FF       add #-1,r1                                       |  355: add     #-1, r1
+FFF8016A  2818       tst r1,r8                                        |  356: tst     r1, r8                          ; T = (addr & (size-1)) == 0
+FFF8016C  8B20       bf 0xfff801b0                                    |  357: bf      oe_ret
+FFF8016E  B15D       bsr 0xfff8042c                                   |  358: bsr     chk_fcu_idle
+FFF80170  0009       nop                                              |  359: nop
+FFF80172  2008       tst r0,r0                                        |  360: tst     r0, r0
+FFF80174  8B1C       bf 0xfff801b0                                    |  361: bf      oe_ret
+FFF80176  DC5C       mov.l @(0xfff802e8),r12 ; =0x80800000            |  363: mov.l   pf_PE_OFFSET, r12
+FFF80178  3C8C       add r8,r12                                       |  364: add     r8, r12                         ; r12 = P/E alias of the block start
+FFF8017A  B17B       bsr 0xfff80474                                   |  365: bsr     pe_enter_notify
+FFF8017C  0009       nop                                              |  366: nop
+FFF8017E  2008       tst r0,r0                                        |  367: tst     r0, r0
+FFF80180  8B14       bf 0xfff801ac                                    |  368: bf      oe_fail_exit
+FFF80182  E020       mov #32,r0                                       |  369: mov     #0x20, r0                       ; block erase: 20 @BA, D0 @BA (Table 24.13)
+FFF80184  2C00       mov.b r0,@r12                                    |  370: mov.b   r0, @r12
+FFF80186  E0D0       mov #-48,r0                                      |  371: mov     #-48, r0                        ; 0xD0
+FFF80188  2C00       mov.b r0,@r12                                    |  372: mov.b   r0, @r12
+FFF8018A  D40D       mov.l @(0xfff801c0),r4 ; =0x002faf08             |  373: mov.l   oe_ERASE_TMO, r4
+FFF8018C  D50D       mov.l @(0xfff801c4),r5 ; =0x00bebc20             |  374: mov.l   oe_ERASE_CAP, r5
+FFF8018E  B281       bsr 0xfff80694                                   |  375: bsr     wait_frdy
+FFF80190  0009       nop                                              |  376: nop
+FFF80192  B08B       bsr 0xfff802ac                                   |  377: bsr     pe_finish                       ; timeout -> reset; else status; leave P/E; cache flush
+FFF80194  0009       nop                                              |  378: nop
+FFF80196  2008       tst r0,r0                                        |  379: tst     r0, r0
+FFF80198  8B0A       bf 0xfff801b0                                    |  380: bf      oe_ret
+FFF8019A  6483       mov r8,r4                                        |  381: mov     r8, r4
+FFF8019C  6593       mov r9,r5                                        |  382: mov     r9, r5
+FFF8019E  B2D3       bsr 0xfff80748                                   |  383: bsr     verify_ff                       ; read-mode blank check of the whole block
+FFF801A0  0009       nop                                              |  384: nop
+FFF801A2  2008       tst r0,r0                                        |  385: tst     r0, r0
+FFF801A4  8904       bt 0xfff801b0                                    |  386: bt      oe_ret
+FFF801A6  D008       mov.l @(0xfff801c8),r0 ; =0x00004003             |  387: mov.l   oe_E_VERIFY_ERASE, r0
+FFF801A8  A002       bra 0xfff801b0                                   |  388: bra     oe_ret
+FFF801AA  0009       nop                                              |  389: nop
+FFF801AC  B086       bsr 0xfff802bc                                   |  391: bsr     pe_fail                         ; entry failed: leave P/E, keep the entry error, cache flush
+FFF801AE  0009       nop                                              |  392: nop
+FFF801B0  4F26       lds.l @r15+,pr                                   |  394: lds.l   @r15+, pr
+FFF801B2  000B       rts                                              |  395: rts
+FFF801B4  0009       nop                                              |  396: nop
+FFF801B6  0000       (pad)                                            |  397: .align  4
+FFF801B8  00002000   (data)                                           |  398: oe_BLK8K:       .long   0x00002000
+FFF801BC  00010000   (data)                                           |  399: oe_BLK64K:      .long   0x00010000
+FFF801C0  002FAF08   (data)                                           |  400: oe_ERASE_TMO:   .long   ERASE_TMO
+FFF801C4  00BEBC20   (data)                                           |  401: oe_ERASE_CAP:   .long   ERASE_CAP
+FFF801C8  00004003   (data)                                           |  402: oe_E_VERIFY_ERASE: .long E_VERIFY_ERASE
+FFF801CC  4F22       sts.l pr,@-r15                                   |  411: sts.l   pr, @-r15
+FFF801CE  B0F3       bsr 0xfff803b8                                   |  412: bsr     chk_cb_ptr
+FFF801D0  0009       nop                                              |  413: nop
+FFF801D2  2008       tst r0,r0                                        |  414: tst     r0, r0
+FFF801D4  8B56       bf 0xfff80284                                    |  415: bf      ow_ret
+FFF801D6  58E2       mov.l @(8,r14),r8                                |  416: mov.l   @(8,r14), r8                    ; r8 = address
+FFF801D8  59E3       mov.l @(12,r14),r9                               |  417: mov.l   @(12,r14), r9                   ; r9 = length
+FFF801DA  5AE4       mov.l @(16,r14),r10                              |  418: mov.l   @(16,r14), r10                  ; r10 = data pointer
+FFF801DC  6483       mov r8,r4                                        |  419: mov     r8, r4
+FFF801DE  6593       mov r9,r5                                        |  420: mov     r9, r5
+FFF801E0  B084       bsr 0xfff802ec                                   |  421: bsr     chk_range
+FFF801E2  0009       nop                                              |  422: nop
+FFF801E4  2008       tst r0,r0                                        |  423: tst     r0, r0
+FFF801E6  8B4D       bf 0xfff80284                                    |  424: bf      ow_ret
+FFF801E8  D03E       mov.l @(0xfff802e4),r0 ; =0x00002003             |  425: mov.l   pf_E_ALIGN, r0
+FFF801EA  E101       mov #1,r1                                        |  426: mov     #1, r1
+FFF801EC  4118       shll8 r1                                         |  427: shll8   r1                              ; 0x100
+FFF801EE  3910       cmp/eq r1,r9                                     |  428: cmp/eq  r1, r9                          ; length must be exactly 0x100
+FFF801F0  8B48       bf 0xfff80284                                    |  429: bf      ow_ret
+FFF801F2  6183       mov r8,r1                                        |  430: mov     r8, r1
+FFF801F4  611C       extu.b r1,r1                                     |  431: extu.b  r1, r1
+FFF801F6  2118       tst r1,r1                                        |  432: tst     r1, r1                          ; address must be 0x100 aligned
+FFF801F8  8B44       bf 0xfff80284                                    |  433: bf      ow_ret
+FFF801FA  D024       mov.l @(0xfff8028c),r0 ; =0x00002004             |  434: mov.l   ow_E_DATAPTR, r0
+FFF801FC  D124       mov.l @(0xfff80290),r1 ; =0xfff80800             |  435: mov.l   ow_RAM_LO, r1
+FFF801FE  3A12       cmp/hs r1,r10                                    |  436: cmp/hs  r1, r10                         ; T = data >= 0xFFF80800
+FFF80200  8B40       bf 0xfff80284                                    |  437: bf      ow_ret
+FFF80202  D124       mov.l @(0xfff80294),r1 ; =0xfff8bf00             |  438: mov.l   ow_RAM_LAST, r1
+FFF80204  31A2       cmp/hs r10,r1                                    |  439: cmp/hs  r10, r1                         ; T = 0xFFF8BF00 >= data  (data+0x100 <= 0xFFF8C000)
+FFF80206  8B3D       bf 0xfff80284                                    |  440: bf      ow_ret
+FFF80208  B110       bsr 0xfff8042c                                   |  441: bsr     chk_fcu_idle
+FFF8020A  0009       nop                                              |  442: nop
+FFF8020C  2008       tst r0,r0                                        |  443: tst     r0, r0
+FFF8020E  8B39       bf 0xfff80284                                    |  444: bf      ow_ret
+FFF80210  6483       mov r8,r4                                        |  445: mov     r8, r4                          ; never program over non-erased cells (manual 24.9.2 (6))
+FFF80212  6593       mov r9,r5                                        |  446: mov     r9, r5                          ; 0x100
+FFF80214  B298       bsr 0xfff80748                                   |  447: bsr     verify_ff
+FFF80216  0009       nop                                              |  448: nop
+FFF80218  2008       tst r0,r0                                        |  449: tst     r0, r0
+FFF8021A  8902       bt 0xfff80222                                    |  450: bt      ow_blank
+FFF8021C  D01E       mov.l @(0xfff80298),r0 ; =0x00004001             |  451: mov.l   ow_E_NOT_BLANK, r0
+FFF8021E  A031       bra 0xfff80284                                   |  452: bra     ow_ret
+FFF80220  0009       nop                                              |  453: nop
+FFF80222  65A3       mov r10,r5                                       |  455: mov     r10, r5
+FFF80224  B2B9       bsr 0xfff8079a                                   |  456: bsr     src_all_ff
+FFF80226  0009       nop                                              |  457: nop
+FFF80228  2008       tst r0,r0                                        |  458: tst     r0, r0
+FFF8022A  892B       bt 0xfff80284                                    |  459: bt      ow_ret                          ; source page all 0xFF and target blank: nothing to program
+FFF8022C  DC2E       mov.l @(0xfff802e8),r12 ; =0x80800000            |  461: mov.l   pf_PE_OFFSET, r12
+FFF8022E  3C8C       add r8,r12                                       |  462: add     r8, r12                         ; r12 = P/E alias of the page
+FFF80230  B120       bsr 0xfff80474                                   |  463: bsr     pe_enter_notify
+FFF80232  0009       nop                                              |  464: nop
+FFF80234  2008       tst r0,r0                                        |  465: tst     r0, r0
+FFF80236  8B23       bf 0xfff80280                                    |  466: bf      ow_fail_exit
+FFF80238  E0E8       mov #-24,r0                                      |  467: mov     #-24, r0                        ; 0xE8 @WA        (Table 24.13 program, 131 cycles)
+FFF8023A  2C00       mov.b r0,@r12                                    |  468: mov.b   r0, @r12
+FFF8023C  E080       mov #-128,r0                                     |  469: mov     #-128, r0                       ; 0x80 @WA
+FFF8023E  2C00       mov.b r0,@r12                                    |  470: mov.b   r0, @r12
+FFF80240  61C3       mov r12,r1                                       |  471: mov     r12, r1                         ; r1 = P/E write pointer
+FFF80242  62A3       mov r10,r2                                       |  472: mov     r10, r2                         ; r2 = source pointer (RAM)
+FFF80244  D315       mov.l @(0xfff8029c),r3 ; =0x00000080             |  473: mov.l   ow_WORDS, r3                    ; 128 words
+FFF80246  6024       mov.b @r2+,r0                                    |  475: mov.b   @r2+, r0
+FFF80248  600C       extu.b r0,r0                                     |  476: extu.b  r0, r0
+FFF8024A  4018       shll8 r0                                         |  477: shll8   r0
+FFF8024C  6424       mov.b @r2+,r4                                    |  478: mov.b   @r2+, r4
+FFF8024E  644C       extu.b r4,r4                                     |  479: extu.b  r4, r4
+FFF80250  204B       or r4,r0                                         |  480: or      r4, r0
+FFF80252  2101       mov.w r0,@r1                                     |  481: mov.w   r0, @r1                         ; word n at WA + 2n (same order as Mazda 0x9A54..0x9A60)
+FFF80254  7102       add #2,r1                                        |  482: add     #2, r1
+FFF80256  4310       dt r3                                            |  483: dt      r3
+FFF80258  8BF5       bf 0xfff80246                                    |  484: bf      ow_word
+FFF8025A  E0D0       mov #-48,r0                                      |  485: mov     #-48, r0                        ; 0xD0 @WA
+FFF8025C  2C00       mov.b r0,@r12                                    |  486: mov.b   r0, @r12
+FFF8025E  D410       mov.l @(0xfff802a0),r4 ; =0x0000927c             |  487: mov.l   ow_PROG_TMO, r4
+FFF80260  D510       mov.l @(0xfff802a4),r5 ; =0x000249f0             |  488: mov.l   ow_PROG_CAP, r5
+FFF80262  B217       bsr 0xfff80694                                   |  489: bsr     wait_frdy
+FFF80264  0009       nop                                              |  490: nop
+FFF80266  B021       bsr 0xfff802ac                                   |  491: bsr     pe_finish
+FFF80268  0009       nop                                              |  492: nop
+FFF8026A  2008       tst r0,r0                                        |  493: tst     r0, r0
+FFF8026C  8B0A       bf 0xfff80284                                    |  494: bf      ow_ret
+FFF8026E  6483       mov r8,r4                                        |  495: mov     r8, r4
+FFF80270  65A3       mov r10,r5                                       |  496: mov     r10, r5
+FFF80272  B284       bsr 0xfff8077e                                   |  497: bsr     verify_eq                       ; read-mode compare of the 256 programmed bytes
+FFF80274  0009       nop                                              |  498: nop
+FFF80276  2008       tst r0,r0                                        |  499: tst     r0, r0
+FFF80278  8904       bt 0xfff80284                                    |  500: bt      ow_ret
+FFF8027A  D00B       mov.l @(0xfff802a8),r0 ; =0x00004002             |  501: mov.l   ow_E_VERIFY_PROG, r0
+FFF8027C  A002       bra 0xfff80284                                   |  502: bra     ow_ret
+FFF8027E  0009       nop                                              |  503: nop
+FFF80280  B01C       bsr 0xfff802bc                                   |  505: bsr     pe_fail
+FFF80282  0009       nop                                              |  506: nop
+FFF80284  4F26       lds.l @r15+,pr                                   |  508: lds.l   @r15+, pr
+FFF80286  000B       rts                                              |  509: rts
+FFF80288  0009       nop                                              |  510: nop
+FFF8028A  0000       (pad)                                            |  511: .align  4
+FFF8028C  00002004   (data)                                           |  512: ow_E_DATAPTR:   .long   E_DATAPTR
+FFF80290  FFF80800   (data)                                           |  513: ow_RAM_LO:      .long   0xFFF80800
+FFF80294  FFF8BF00   (data)                                           |  514: ow_RAM_LAST:    .long   0xFFF8BF00
+FFF80298  00004001   (data)                                           |  515: ow_E_NOT_BLANK: .long   E_NOT_BLANK
+FFF8029C  00000080   (data)                                           |  516: ow_WORDS:       .long   128
+FFF802A0  0000927C   (data)                                           |  517: ow_PROG_TMO:    .long   PROG_TMO
+FFF802A4  000249F0   (data)                                           |  518: ow_PROG_CAP:    .long   PROG_CAP
+FFF802A8  00004002   (data)                                           |  519: ow_E_VERIFY_PROG: .long E_VERIFY_PROG
+FFF802AC  4F22       sts.l pr,@-r15                                   |  527: sts.l   pr, @-r15
+FFF802AE  2008       tst r0,r0                                        |  528: tst     r0, r0
+FFF802B0  8907       bt 0xfff802c2                                    |  529: bt      pf_ready
+FFF802B2  B161       bsr 0xfff80578                                   |  530: bsr     fcu_reset                       ; FRDY timeout: FCU reset, re-notify, exit (Fig 24.20)
+FFF802B4  0009       nop                                              |  531: nop
+FFF802B6  D00A       mov.l @(0xfff802e0),r0 ; =0x00003004             |  532: mov.l   pf_E_CMD_TMO, r0
+FFF802B8  A00B       bra 0xfff802d2                                   |  533: bra     pf_flush
+FFF802BA  0009       nop                                              |  534: nop
+FFF802BC  4F22       sts.l pr,@-r15                                   |  536: sts.l   pr, @-r15
+FFF802BE  A002       bra 0xfff802c6                                   |  537: bra     pf_leave
+FFF802C0  0009       nop                                              |  538: nop
+FFF802C2  B11B       bsr 0xfff804fc                                   |  540: bsr     cmd_status                      ; r0 = 0 or E_CMD|FPESTAT|FSTATR0
+FFF802C4  0009       nop                                              |  541: nop
+FFF802C6  6B03       mov r0,r11                                       |  543: mov     r0, r11
+FFF802C8  B145       bsr 0xfff80556                                   |  544: bsr     pe_leave
+FFF802CA  0009       nop                                              |  545: nop
+FFF802CC  2BB8       tst r11,r11                                      |  546: tst     r11, r11
+FFF802CE  8900       bt 0xfff802d2                                    |  547: bt      pf_flush
+FFF802D0  60B3       mov r11,r0                                       |  548: mov     r11, r0                         ; command (or entry) error wins over exit status
+FFF802D2  6B03       mov r0,r11                                       |  550: mov     r0, r11
+FFF802D4  B22E       bsr 0xfff80734                                   |  551: bsr     rom_cache_flush
+FFF802D6  0009       nop                                              |  552: nop
+FFF802D8  60B3       mov r11,r0                                       |  553: mov     r11, r0
+FFF802DA  4F26       lds.l @r15+,pr                                   |  554: lds.l   @r15+, pr
+FFF802DC  000B       rts                                              |  555: rts
+FFF802DE  0009       nop                                              |  556: nop
+FFF802E0  00003004   (data)                                           |  558: pf_E_CMD_TMO:   .long   E_CMD_TMO
+FFF802E4  00002003   (data)                                           |  559: pf_E_ALIGN:     .long   E_ALIGN                 ; shared by op_erase / op_write
+FFF802E8  80800000   (data)                                           |  560: pf_PE_OFFSET:   .long   PE_OFFSET
+FFF802EC  D00B       mov.l @(0xfff8031c),r0 ; =0x00002001             |  566: mov.l   cr_E_HARD, r0
+FFF802EE  2558       tst r5,r5                                        |  567: tst     r5, r5
+FFF802F0  8911       bt 0xfff80316                                    |  568: bt      cr_ret                          ; length 0
+FFF802F2  6643       mov r4,r6                                        |  569: mov     r4, r6
+FFF802F4  365C       add r5,r6                                        |  570: add     r5, r6                          ; r6 = end (exclusive)
+FFF802F6  3646       cmp/hi r4,r6                                     |  571: cmp/hi  r4, r6                          ; T = end > addr (no 32-bit wrap)
+FFF802F8  8B0D       bf 0xfff80316                                    |  572: bf      cr_ret
+FFF802FA  D109       mov.l @(0xfff80320),r1 ; =0x00008000             |  573: mov.l   cr_HARD_LO, r1
+FFF802FC  3412       cmp/hs r1,r4                                     |  574: cmp/hs  r1, r4                          ; T = addr >= 0x8000
+FFF802FE  8B0A       bf 0xfff80316                                    |  575: bf      cr_ret
+FFF80300  D108       mov.l @(0xfff80324),r1 ; =0x00060000             |  576: mov.l   cr_HARD_HI, r1
+FFF80302  3162       cmp/hs r6,r1                                     |  577: cmp/hs  r6, r1                          ; T = 0x60000 >= end
+FFF80304  8B07       bf 0xfff80316                                    |  578: bf      cr_ret
+FFF80306  D008       mov.l @(0xfff80328),r0 ; =0x00002002             |  579: mov.l   cr_E_POLICY, r0
+FFF80308  D108       mov.l @(0xfff8032c),r1 ; =0x0000c000             |  580: mov.l   cr_POLICY_LO, r1
+FFF8030A  3412       cmp/hs r1,r4                                     |  581: cmp/hs  r1, r4                          ; T = addr >= POLICY_LO
+FFF8030C  8B03       bf 0xfff80316                                    |  582: bf      cr_ret
+FFF8030E  D108       mov.l @(0xfff80330),r1 ; =0x00060000             |  583: mov.l   cr_POLICY_HI, r1
+FFF80310  3162       cmp/hs r6,r1                                     |  584: cmp/hs  r6, r1                          ; T = POLICY_HI >= end
+FFF80312  8B00       bf 0xfff80316                                    |  585: bf      cr_ret
+FFF80314  E000       mov #0,r0                                        |  586: mov     #0, r0
+FFF80316  000B       rts                                              |  588: rts
+FFF80318  0009       nop                                              |  589: nop
+FFF8031A  0000       (pad)                                            |  590: .align  4
+FFF8031C  00002001   (data)                                           |  591: cr_E_HARD:      .long   E_RANGE_HARD
+FFF80320  00008000   (data)                                           |  592: cr_HARD_LO:     .long   HARD_LO
+FFF80324  00060000   (data)                                           |  593: cr_HARD_HI:     .long   HARD_HI
+FFF80328  00002002   (data)                                           |  594: cr_E_POLICY:    .long   E_RANGE_POLICY
+FFF8032C  0000C000   (data)                                           |  595: cr_POLICY_LO:   .long   POLICY_LO
+FFF80330  00060000   (data)                                           |  596: cr_POLICY_HI:   .long   POLICY_HI
+FFF80334  D106       mov.l @(0xfff80350),r1 ; =0xfff80000             |  602: mov.l   cs_BASE, r1
+FFF80336  D207       mov.l @(0xfff80354),r2 ; =0x00000200             |  603: mov.l   cs_NLONGS, r2
+FFF80338  E300       mov #0,r3                                        |  604: mov     #0, r3
+FFF8033A  6416       mov.l @r1+,r4                                    |  606: mov.l   @r1+, r4
+FFF8033C  334C       add r4,r3                                        |  607: add     r4, r3
+FFF8033E  4210       dt r2                                            |  608: dt      r2
+FFF80340  8BFB       bf 0xfff8033a                                    |  609: bf      cs_loop
+FFF80342  E000       mov #0,r0                                        |  610: mov     #0, r0
+FFF80344  2338       tst r3,r3                                        |  611: tst     r3, r3
+FFF80346  8900       bt 0xfff8034a                                    |  612: bt      cs_ret
+FFF80348  D003       mov.l @(0xfff80358),r0 ; =0x00001001             |  613: mov.l   cs_E_SELFSUM, r0
+FFF8034A  000B       rts                                              |  615: rts
+FFF8034C  0009       nop                                              |  616: nop
+FFF8034E  0000       (pad)                                            |  617: .align  4
+FFF80350  FFF80000   (data)                                           |  618: cs_BASE:        .long   hdr
+FFF80354  00000200   (data)                                           |  619: cs_NLONGS:      .long   (blob_end - hdr) >> 2
+FFF80358  00001001   (data)                                           |  620: cs_E_SELFSUM:   .long   E_SELFSUM
+FFF8035C  4F22       sts.l pr,@-r15                                   |  628: sts.l   pr, @-r15
+FFF8035E  D110       mov.l @(0xfff803a0),r1 ; =0xfff80ff8             |  629: mov.l   rc_WDTPTR, r1
+FFF80360  6112       mov.l @r1,r1                                     |  630: mov.l   @r1, r1
+FFF80362  D210       mov.l @(0xfff803a4),r2 ; =0xfff80f74             |  631: mov.l   rc_WDT_RAM, r2
+FFF80364  D010       mov.l @(0xfff803a8),r0 ; =0x00001003             |  632: mov.l   rc_E_WDTPTR, r0
+FFF80366  3210       cmp/eq r1,r2                                     |  633: cmp/eq  r1, r2
+FFF80368  8B0E       bf 0xfff80388                                    |  634: bf      rc_ret
+FFF8036A  D010       mov.l @(0xfff803ac),r0 ; =0x00001004             |  635: mov.l   rc_E_RAMCOPY, r0
+FFF8036C  D110       mov.l @(0xfff803b0),r1 ; =0x00004a58             |  636: mov.l   rc_TICK_ROM, r1
+FFF8036E  D216       mov.l @(0xfff803c8),r2 ; =0xfff80df0             |  637: mov.l   cp_CALLBACK, r2                 ; RAM tick_service 0xFFF80DF0
+FFF80370  E361       mov #97,r3                                       |  638: mov     #97, r3
+FFF80372  4300       shll r3                                          |  639: shll    r3                              ; 0x184 bytes = 194 halfwords
+FFF80374  B00B       bsr 0xfff8038e                                   |  640: bsr     rc_cmp
+FFF80376  0009       nop                                              |  641: nop
+FFF80378  8B06       bf 0xfff80388                                    |  642: bf      rc_ret
+FFF8037A  D10E       mov.l @(0xfff803b4),r1 ; =0x000022ee             |  643: mov.l   rc_WDT_ROM, r1
+FFF8037C  D209       mov.l @(0xfff803a4),r2 ; =0xfff80f74             |  644: mov.l   rc_WDT_RAM, r2
+FFF8037E  E336       mov #54,r3                                       |  645: mov     #54, r3                         ; 0x6C bytes = 54 halfwords
+FFF80380  B005       bsr 0xfff8038e                                   |  646: bsr     rc_cmp
+FFF80382  0009       nop                                              |  647: nop
+FFF80384  8B00       bf 0xfff80388                                    |  648: bf      rc_ret
+FFF80386  E000       mov #0,r0                                        |  649: mov     #0, r0
+FFF80388  4F26       lds.l @r15+,pr                                   |  651: lds.l   @r15+, pr
+FFF8038A  000B       rts                                              |  652: rts
+FFF8038C  0009       nop                                              |  653: nop
+FFF8038E  6415       mov.w @r1+,r4                                    |  656: mov.w   @r1+, r4
+FFF80390  6525       mov.w @r2+,r5                                    |  657: mov.w   @r2+, r5
+FFF80392  3540       cmp/eq r4,r5                                     |  658: cmp/eq  r4, r5
+FFF80394  8B02       bf 0xfff8039c                                    |  659: bf      rc_cret
+FFF80396  4310       dt r3                                            |  660: dt      r3
+FFF80398  8BF9       bf 0xfff8038e                                    |  661: bf      rc_cmp
+FFF8039A  0018       sett                                             |  662: sett
+FFF8039C  000B       rts                                              |  664: rts
+FFF8039E  0009       nop                                              |  665: nop
+FFF803A0  FFF80FF8   (data)                                           |  667: rc_WDTPTR:      .long   0xFFF80FF8
+FFF803A4  FFF80F74   (data)                                           |  668: rc_WDT_RAM:     .long   0xFFF80F74
+FFF803A8  00001003   (data)                                           |  669: rc_E_WDTPTR:    .long   E_WDTPTR
+FFF803AC  00001004   (data)                                           |  670: rc_E_RAMCOPY:   .long   E_RAMCOPY
+FFF803B0  00004A58   (data)                                           |  671: rc_TICK_ROM:    .long   0x00004A58
+FFF803B4  000022EE   (data)                                           |  672: rc_WDT_ROM:     .long   0x000022EE
+FFF803B8  51E5       mov.l @(20,r14),r1                               |  677: mov.l   @(20,r14), r1                   ; param+0x14
+FFF803BA  D203       mov.l @(0xfff803c8),r2 ; =0xfff80df0             |  678: mov.l   cp_CALLBACK, r2
+FFF803BC  E000       mov #0,r0                                        |  679: mov     #0, r0
+FFF803BE  3210       cmp/eq r1,r2                                     |  680: cmp/eq  r1, r2
+FFF803C0  8900       bt 0xfff803c4                                    |  681: bt      cp_ret
+FFF803C2  D002       mov.l @(0xfff803cc),r0 ; =0x00001002             |  682: mov.l   cp_E_CALLBACK, r0
+FFF803C4  000B       rts                                              |  684: rts
+FFF803C6  0009       nop                                              |  685: nop
+FFF803C8  FFF80DF0   (data)                                           |  687: cp_CALLBACK:    .long   0xFFF80DF0
+FFF803CC  00001002   (data)                                           |  688: cp_E_CALLBACK:  .long   E_CALLBACK
+FFF803D0  D105       mov.l @(0xfff803e8),r1 ; =0xff46e808             |  693: mov.l   ck_PBCDR, r1
+FFF803D2  6012       mov.l @r1,r0                                     |  694: mov.l   @r1, r0
+FFF803D4  4029       shlr16 r0                                        |  695: shlr16  r0
+FFF803D6  4019       shlr8 r0                                         |  696: shlr8   r0
+FFF803D8  C903       and #0x3,r0                                      |  697: and     #3, r0
+FFF803DA  8803       cmp/eq #3,r0                                     |  698: cmp/eq  #3, r0
+FFF803DC  E000       mov #0,r0                                        |  699: mov     #0, r0
+FFF803DE  8900       bt 0xfff803e2                                    |  700: bt      ck_ret
+FFF803E0  D002       mov.l @(0xfff803ec),r0 ; =0x00001005             |  701: mov.l   ck_E_CLOCK, r0
+FFF803E2  000B       rts                                              |  703: rts
+FFF803E4  0009       nop                                              |  704: nop
+FFF803E6  0000       (pad)                                            |  705: .align  4
+FFF803E8  FF46E808   (data)                                           |  706: ck_PBCDR:       .long   0xFF46E808
+FFF803EC  00001005   (data)                                           |  707: ck_E_CLOCK:     .long   E_CLOCK
+FFF803F0  D10B       mov.l @(0xfff80420),r1 ; =0xfffec000             |  714: mov.l   cm_CMT, r1                      ; CMT base: CM01STR +0, CM1CR +8, CM1CNT +10, CM1CMSE +12
+FFF803F2  6011       mov.w @r1,r0                                     |  715: mov.w   @r1, r0
+FFF803F4  C802       tst #0x2,r0                                      |  716: tst     #2, r0
+FFF803F6  890D       bt 0xfff80414                                    |  717: bt      cm_fail                         ; STR1 = 0
+FFF803F8  8514       mov.w @(8,r1),r0                                 |  718: mov.w   @(8,r1), r0
+FFF803FA  C803       tst #0x3,r0                                      |  719: tst     #3, r0
+FFF803FC  8B0A       bf 0xfff80414                                    |  720: bf      cm_fail                         ; CKS != 0
+FFF803FE  8516       mov.w @(12,r1),r0                                |  721: mov.w   @(12,r1), r0
+FFF80400  88FF       cmp/eq #-1,r0                                    |  722: cmp/eq  #-1, r0                         ; CM1CMSE = 0xFFFF (sign-extended)
+FFF80402  8B07       bf 0xfff80414                                    |  723: bf      cm_fail
+FFF80404  8515       mov.w @(10,r1),r0                                |  724: mov.w   @(10,r1), r0
+FFF80406  6203       mov r0,r2                                        |  725: mov     r0, r2                          ; first CM1CNT sample
+FFF80408  D307       mov.l @(0xfff80428),r3 ; =0x00000fa0             |  726: mov.l   cm_SPIN, r3
+FFF8040A  8515       mov.w @(10,r1),r0                                |  728: mov.w   @(10,r1), r0
+FFF8040C  3020       cmp/eq r2,r0                                     |  729: cmp/eq  r2, r0
+FFF8040E  8B04       bf 0xfff8041a                                    |  730: bf      cm_ok                           ; counter moved
+FFF80410  4310       dt r3                                            |  731: dt      r3
+FFF80412  8BFA       bf 0xfff8040a                                    |  732: bf      cm_spin
+FFF80414  D003       mov.l @(0xfff80424),r0 ; =0x00001006             |  734: mov.l   cm_E_CMT, r0
+FFF80416  000B       rts                                              |  735: rts
+FFF80418  0009       nop                                              |  736: nop
+FFF8041A  E000       mov #0,r0                                        |  738: mov     #0, r0
+FFF8041C  000B       rts                                              |  739: rts
+FFF8041E  0009       nop                                              |  740: nop
+FFF80420  FFFEC000   (data)                                           |  742: cm_CMT:         .long   0xFFFEC000
+FFF80424  00001006   (data)                                           |  743: cm_E_CMT:       .long   E_CMT
+FFF80428  00000FA0   (data)                                           |  744: cm_SPIN:        .long   CMT_SPIN                ; L3: bounded far below the watchdog, see CMT_SPIN
+FFF8042C  D00D       mov.l @(0xfff80464),r0 ; =0x00003001             |  751: mov.l   fi_E_NOT_IDLE, r0
+FFF8042E  D183       mov.l @(0xfff8063c),r1 ; =0xffffa902             |  752: mov.l   px_FENTRYR, r1
+FFF80430  6211       mov.w @r1,r2                                     |  753: mov.w   @r1, r2
+FFF80432  622D       extu.w r2,r2                                     |  754: extu.w  r2, r2
+FFF80434  2228       tst r2,r2                                        |  755: tst     r2, r2
+FFF80436  8B12       bf 0xfff8045e                                    |  756: bf      fi_ret
+FFF80438  D17E       mov.l @(0xfff80634),r1 ; =0xffffa900             |  757: mov.l   px_FSTATR0, r1
+FFF8043A  6211       mov.w @r1,r2                                     |  758: mov.w   @r1, r2                         ; FSTATR0:FSTATR1 in one word access
+FFF8043C  622D       extu.w r2,r2                                     |  759: extu.w  r2, r2
+FFF8043E  D30A       mov.l @(0xfff80468),r3 ; =0x0000fb83             |  760: mov.l   fi_MASK, r3
+FFF80440  2239       and r3,r2                                        |  761: and     r3, r2
+FFF80442  D30A       mov.l @(0xfff8046c),r3 ; =0x00008000             |  762: mov.l   fi_WANT, r3
+FFF80444  3230       cmp/eq r3,r2                                     |  763: cmp/eq  r3, r2
+FFF80446  8B0A       bf 0xfff8045e                                    |  764: bf      fi_ret
+FFF80448  D17E       mov.l @(0xfff80644),r1 ; =0xffffa810             |  765: mov.l   px_FASTAT, r1
+FFF8044A  6210       mov.b @r1,r2                                     |  766: mov.b   @r1, r2
+FFF8044C  622C       extu.b r2,r2                                     |  767: extu.b  r2, r2
+FFF8044E  2228       tst r2,r2                                        |  768: tst     r2, r2
+FFF80450  8B05       bf 0xfff8045e                                    |  769: bf      fi_ret
+FFF80452  D107       mov.l @(0xfff80470),r1 ; =0xffffa820             |  770: mov.l   fi_ROMMAT, r1
+FFF80454  6211       mov.w @r1,r2                                     |  771: mov.w   @r1, r2
+FFF80456  E301       mov #1,r3                                        |  772: mov     #1, r3
+FFF80458  2238       tst r3,r2                                        |  773: tst     r3, r2
+FFF8045A  8B00       bf 0xfff8045e                                    |  774: bf      fi_ret
+FFF8045C  E000       mov #0,r0                                        |  775: mov     #0, r0
+FFF8045E  000B       rts                                              |  777: rts
+FFF80460  0009       nop                                              |  778: nop
+FFF80462  0000       (pad)                                            |  779: .align  4
+FFF80464  00003001   (data)                                           |  780: fi_E_NOT_IDLE:  .long   E_FCU_NOT_IDLE
+FFF80468  0000FB83   (data)                                           |  781: fi_MASK:        .long   0x0000FB83
+FFF8046C  00008000   (data)                                           |  782: fi_WANT:        .long   0x00008000
+FFF80470  FFFFA820   (data)                                           |  783: fi_ROMMAT:      .long   0xFFFFA820
+FFF80474  4F22       sts.l pr,@-r15                                   |  790: sts.l   pr, @-r15
+FFF80476  D171       mov.l @(0xfff8063c),r1 ; =0xffffa902             |  791: mov.l   px_FENTRYR, r1
+FFF80478  D075       mov.l @(0xfff80650),r0 ; =0x0000aa00             |  792: mov.l   px_AA00, r0
+FFF8047A  7001       add #1,r0                                        |  793: add     #1, r0                          ; AA01
+FFF8047C  2101       mov.w r0,@r1                                     |  794: mov.w   r0, @r1
+FFF8047E  6011       mov.w @r1,r0                                     |  795: mov.w   @r1, r0                         ; dummy read
+FFF80480  0009       nop                                              |  796: nop
+FFF80482  0009       nop                                              |  797: nop
+FFF80484  0009       nop                                              |  798: nop
+FFF80486  0009       nop                                              |  799: nop
+FFF80488  0009       nop                                              |  800: nop
+FFF8048A  6011       mov.w @r1,r0                                     |  801: mov.w   @r1, r0
+FFF8048C  600D       extu.w r0,r0                                     |  802: extu.w  r0, r0
+FFF8048E  8801       cmp/eq #1,r0                                     |  803: cmp/eq  #1, r0
+FFF80490  8902       bt 0xfff80498                                    |  804: bt      pn_entered
+FFF80492  D016       mov.l @(0xfff804ec),r0 ; =0x00003002             |  805: mov.l   pn_E_FENTRY_SET, r0
+FFF80494  A026       bra 0xfff804e4                                   |  806: bra     pn_ret
+FFF80496  0009       nop                                              |  807: nop
+FFF80498  D115       mov.l @(0xfff804f0),r1 ; =0xffffa938             |  814: mov.l   pn_PBAN, r1
+FFF8049A  E00A       mov #10,r0                                       |  815: mov     #PBAN_MHZ, r0
+FFF8049C  2101       mov.w r0,@r1                                     |  816: mov.w   r0, @r1
+FFF8049E  E0E9       mov #-23,r0                                      |  817: mov     #-23, r0                        ; 0xE9
+FFF804A0  2C00       mov.b r0,@r12                                    |  818: mov.b   r0, @r12
+FFF804A2  E003       mov #3,r0                                        |  819: mov     #3, r0
+FFF804A4  2C00       mov.b r0,@r12                                    |  820: mov.b   r0, @r12
+FFF804A6  E00F       mov #15,r0                                       |  821: mov     #15, r0
+FFF804A8  4018       shll8 r0                                         |  822: shll8   r0
+FFF804AA  CB0F       or #0xf,r0                                       |  823: or      #15, r0                         ; 0x0F0F
+FFF804AC  2C01       mov.w r0,@r12                                    |  824: mov.w   r0, @r12
+FFF804AE  2C01       mov.w r0,@r12                                    |  825: mov.w   r0, @r12
+FFF804B0  2C01       mov.w r0,@r12                                    |  826: mov.w   r0, @r12
+FFF804B2  E0D0       mov #-48,r0                                      |  827: mov     #-48, r0                        ; 0xD0
+FFF804B4  2C00       mov.b r0,@r12                                    |  828: mov.b   r0, @r12
+FFF804B6  D464       mov.l @(0xfff80648),r4 ; =0x000030d4             |  829: mov.l   px_NOTIFY_TMO, r4
+FFF804B8  D564       mov.l @(0xfff8064c),r5 ; =0x0000c350             |  830: mov.l   px_NOTIFY_CAP, r5
+FFF804BA  B0EB       bsr 0xfff80694                                   |  831: bsr     wait_frdy
+FFF804BC  0009       nop                                              |  832: nop
+FFF804BE  2008       tst r0,r0                                        |  833: tst     r0, r0
+FFF804C0  8902       bt 0xfff804c8                                    |  834: bt      pn_ready
+FFF804C2  D00C       mov.l @(0xfff804f4),r0 ; =0x00003003             |  835: mov.l   pn_E_NOTIFY_TMO, r0
+FFF804C4  A00E       bra 0xfff804e4                                   |  836: bra     pn_ret
+FFF804C6  0009       nop                                              |  837: nop
+FFF804C8  B02E       bsr 0xfff80528                                   |  839: bsr     fw_note                         ; G7: FSTATR1 errors before any P/E command (latched)
+FFF804CA  0009       nop                                              |  840: nop
+FFF804CC  6203       mov r0,r2                                        |  841: mov     r0, r2
+FFF804CE  D159       mov.l @(0xfff80634),r1 ; =0xffffa900             |  842: mov.l   px_FSTATR0, r1
+FFF804D0  6010       mov.b @r1,r0                                     |  843: mov.b   @r1, r0
+FFF804D2  C970       and #0x70,r0                                     |  844: and     #0x70, r0                       ; ILGLERR | ERSERR | PRGERR
+FFF804D4  202B       or r2,r0                                         |  845: or      r2, r0                          ; | FCUERR | FRDTCT | FRCRCT
+FFF804D6  2008       tst r0,r0                                        |  846: tst     r0, r0
+FFF804D8  8903       bt 0xfff804e2                                    |  847: bt      pn_ok
+FFF804DA  D107       mov.l @(0xfff804f8),r1 ; =0x00003100             |  848: mov.l   pn_E_NOTIFY_ERR, r1
+FFF804DC  201B       or r1,r0                                         |  849: or      r1, r0
+FFF804DE  A001       bra 0xfff804e4                                   |  850: bra     pn_ret
+FFF804E0  0009       nop                                              |  851: nop
+FFF804E2  E000       mov #0,r0                                        |  853: mov     #0, r0
+FFF804E4  4F26       lds.l @r15+,pr                                   |  855: lds.l   @r15+, pr
+FFF804E6  000B       rts                                              |  856: rts
+FFF804E8  0009       nop                                              |  857: nop
+FFF804EA  0000       (pad)                                            |  858: .align  4
+FFF804EC  00003002   (data)                                           |  859: pn_E_FENTRY_SET: .long  E_FENTRY_SET
+FFF804F0  FFFFA938   (data)                                           |  860: pn_PBAN:        .long   0xFFFFA938
+FFF804F4  00003003   (data)                                           |  861: pn_E_NOTIFY_TMO: .long  E_NOTIFY_TMO
+FFF804F8  00003100   (data)                                           |  862: pn_E_NOTIFY_ERR: .long  E_NOTIFY_ERR
+FFF804FC  D14D       mov.l @(0xfff80634),r1 ; =0xffffa900             |  871: mov.l   px_FSTATR0, r1
+FFF804FE  6010       mov.b @r1,r0                                     |  872: mov.b   @r1, r0
+FFF80500  600C       extu.b r0,r0                                     |  873: extu.b  r0, r0
+FFF80502  C870       tst #0x70,r0                                     |  874: tst     #0x70, r0
+FFF80504  8909       bt 0xfff8051a                                    |  875: bt      cd_ok
+FFF80506  6203       mov r0,r2                                        |  876: mov     r0, r2
+FFF80508  D105       mov.l @(0xfff80520),r1 ; =0xffffa91c             |  877: mov.l   cd_FPESTAT, r1
+FFF8050A  6011       mov.w @r1,r0                                     |  878: mov.w   @r1, r0
+FFF8050C  C93F       and #0x3f,r0                                     |  879: and     #0x3F, r0
+FFF8050E  4018       shll8 r0                                         |  880: shll8   r0
+FFF80510  202B       or r2,r0                                         |  881: or      r2, r0
+FFF80512  D104       mov.l @(0xfff80524),r1 ; =0x00008000             |  882: mov.l   cd_E_CMD, r1
+FFF80514  201B       or r1,r0                                         |  883: or      r1, r0
+FFF80516  000B       rts                                              |  884: rts
+FFF80518  0009       nop                                              |  885: nop
+FFF8051A  E000       mov #0,r0                                        |  887: mov     #0, r0
+FFF8051C  000B       rts                                              |  888: rts
+FFF8051E  0009       nop                                              |  889: nop
+FFF80520  FFFFA91C   (data)                                           |  891: cd_FPESTAT:     .long   0xFFFFA91C
+FFF80524  00008000   (data)                                           |  892: cd_E_CMD:       .long   E_CMD
+FFF80528  D142       mov.l @(0xfff80634),r1 ; =0xffffa900             |  900: mov.l   px_FSTATR0, r1
+FFF8052A  8411       mov.b @(1,r1),r0                                 |  901: mov.b   @(1,r1), r0                     ; FSTATR1
+FFF8052C  C983       and #0x83,r0                                     |  902: and     #0x83, r0
+FFF8052E  D14B       mov.l @(0xfff8065c),r1 ; =0xfff807d0             |  903: mov.l   px_STICKY, r1
+FFF80530  2008       tst r0,r0                                        |  904: tst     r0, r0
+FFF80532  8900       bt 0xfff80536                                    |  905: bt      fn_ret
+FFF80534  2102       mov.l r0,@r1                                     |  906: mov.l   r0, @r1
+FFF80536  6012       mov.l @r1,r0                                     |  908: mov.l   @r1, r0                         ; r0 = latch (0 = no FCU firmware error in this session)
+FFF80538  000B       rts                                              |  909: rts
+FFF8053A  0009       nop                                              |  910: nop
+FFF8053C  D13F       mov.l @(0xfff8063c),r1 ; =0xffffa902             |  915: mov.l   px_FENTRYR, r1
+FFF8053E  D044       mov.l @(0xfff80650),r0 ; =0x0000aa00             |  916: mov.l   px_AA00, r0
+FFF80540  2101       mov.w r0,@r1                                     |  917: mov.w   r0, @r1
+FFF80542  6011       mov.w @r1,r0                                     |  918: mov.w   @r1, r0                         ; dummy read
+FFF80544  0009       nop                                              |  919: nop
+FFF80546  0009       nop                                              |  920: nop
+FFF80548  0009       nop                                              |  921: nop
+FFF8054A  0009       nop                                              |  922: nop
+FFF8054C  0009       nop                                              |  923: nop
+FFF8054E  6011       mov.w @r1,r0                                     |  924: mov.w   @r1, r0
+FFF80550  600D       extu.w r0,r0                                     |  925: extu.w  r0, r0
+FFF80552  000B       rts                                              |  926: rts
+FFF80554  0009       nop                                              |  927: nop
+FFF80556  4F22       sts.l pr,@-r15                                   |  932: sts.l   pr, @-r15
+FFF80558  D136       mov.l @(0xfff80634),r1 ; =0xffffa900             |  933: mov.l   px_FSTATR0, r1
+FFF8055A  6010       mov.b @r1,r0                                     |  934: mov.b   @r1, r0
+FFF8055C  C880       tst #0x80,r0                                     |  935: tst     #0x80, r0
+FFF8055E  8903       bt 0xfff80568                                    |  936: bt      pl_busy
+FFF80560  B01D       bsr 0xfff8059e                                   |  937: bsr     pe_exit
+FFF80562  0009       nop                                              |  938: nop
+FFF80564  A005       bra 0xfff80572                                   |  939: bra     pl_ret
+FFF80566  0009       nop                                              |  940: nop
+FFF80568  B006       bsr 0xfff80578                                   |  942: bsr     fcu_reset                       ; FRDY=0: reset, re-notify, back to read mode
+FFF8056A  0009       nop                                              |  943: nop
+FFF8056C  2008       tst r0,r0                                        |  944: tst     r0, r0
+FFF8056E  8B00       bf 0xfff80572                                    |  945: bf      pl_ret                          ; keep the more specific error
+FFF80570  D031       mov.l @(0xfff80638),r0 ; =0x00003005             |  946: mov.l   px_E_EXIT_RESET, r0
+FFF80572  4F26       lds.l @r15+,pr                                   |  948: lds.l   @r15+, pr
+FFF80574  000B       rts                                              |  949: rts
+FFF80576  0009       nop                                              |  950: nop
+FFF80578  4F22       sts.l pr,@-r15                                   |  960: sts.l   pr, @-r15
+FFF8057A  B071       bsr 0xfff80660                                   |  961: bsr     fcu_freset
+FFF8057C  0009       nop                                              |  962: nop
+FFF8057E  BF79       bsr 0xfff80474                                   |  963: bsr     pe_enter_notify
+FFF80580  0009       nop                                              |  964: nop
+FFF80582  2008       tst r0,r0                                        |  965: tst     r0, r0
+FFF80584  8B04       bf 0xfff80590                                    |  966: bf      fr_fail
+FFF80586  BFD9       bsr 0xfff8053c                                   |  967: bsr     pe_aa00                         ; FRDY = 1 and no error bits after a clean notification
+FFF80588  0009       nop                                              |  968: nop
+FFF8058A  2008       tst r0,r0                                        |  969: tst     r0, r0
+FFF8058C  8904       bt 0xfff80598                                    |  970: bt      fr_ret                          ; r0 = 0
+FFF8058E  D031       mov.l @(0xfff80654),r0 ; =0x00003007             |  971: mov.l   px_E_EXIT_FENTRY, r0
+FFF80590  2F06       mov.l r0,@-r15                                   |  973: mov.l   r0, @-r15
+FFF80592  B065       bsr 0xfff80660                                   |  974: bsr     fcu_freset                      ; leave nothing in P/E mode: FENTRYR -> 0
+FFF80594  0009       nop                                              |  975: nop
+FFF80596  60F6       mov.l @r15+,r0                                   |  976: mov.l   @r15+, r0
+FFF80598  4F26       lds.l @r15+,pr                                   |  978: lds.l   @r15+, pr
+FFF8059A  000B       rts                                              |  979: rts
+FFF8059C  0009       nop                                              |  980: nop
+FFF8059E  4F22       sts.l pr,@-r15                                   |  986: sts.l   pr, @-r15
+FFF805A0  2F86       mov.l r8,@-r15                                   |  987: mov.l   r8, @-r15
+FFF805A2  2F96       mov.l r9,@-r15                                   |  988: mov.l   r9, @-r15
+FFF805A4  E800       mov #0,r8                                        |  989: mov     #0, r8                          ; r8 = result
+FFF805A6  D123       mov.l @(0xfff80634),r1 ; =0xffffa900             |  990: mov.l   px_FSTATR0, r1
+FFF805A8  6010       mov.b @r1,r0                                     |  991: mov.b   @r1, r0
+FFF805AA  600C       extu.b r0,r0                                     |  992: extu.b  r0, r0
+FFF805AC  C880       tst #0x80,r0                                     |  993: tst     #0x80, r0
+FFF805AE  8B04       bf 0xfff805ba                                    |  994: bf      px_ready
+FFF805B0  BFE2       bsr 0xfff80578                                   |  995: bsr     fcu_reset                       ; FRDY stuck: reset + re-notify (FENTRYR -> 0)
+FFF805B2  0009       nop                                              |  996: nop
+FFF805B4  D820       mov.l @(0xfff80638),r8 ; =0x00003005             |  997: mov.l   px_E_EXIT_RESET, r8
+FFF805B6  A028       bra 0xfff8060a                                   |  998: bra     px_aa00
+FFF805B8  0009       nop                                              |  999: nop
+FFF805BA  6903       mov r0,r9                                        | 1001: mov     r0, r9                          ; r9 = FSTATR0
+FFF805BC  C870       tst #0x70,r0                                     | 1002: tst     #0x70, r0
+FFF805BE  8924       bt 0xfff8060a                                    | 1003: bt      px_aa00                         ; no error bits
+FFF805C0  D11E       mov.l @(0xfff8063c),r1 ; =0xffffa902             | 1004: mov.l   px_FENTRYR, r1
+FFF805C2  6011       mov.w @r1,r0                                     | 1005: mov.w   @r1, r0
+FFF805C4  600D       extu.w r0,r0                                     | 1006: extu.w  r0, r0
+FFF805C6  8801       cmp/eq #1,r0                                     | 1007: cmp/eq  #1, r0
+FFF805C8  8902       bt 0xfff805d0                                    | 1008: bt      px_inpe
+FFF805CA  D81D       mov.l @(0xfff80640),r8 ; =0x00003006             | 1009: mov.l   px_E_EXIT_LOCKED, r8            ; not in ROM P/E mode: a status clear would itself be illegal
+FFF805CC  A01D       bra 0xfff8060a                                   | 1010: bra     px_aa00
+FFF805CE  0009       nop                                              | 1011: nop
+FFF805D0  6093       mov r9,r0                                        | 1013: mov     r9, r0
+FFF805D2  C840       tst #0x40,r0                                     | 1014: tst     #0x40, r0                       ; ILGLERR?
+FFF805D4  8906       bt 0xfff805e4                                    | 1015: bt      px_clear
+FFF805D6  D11B       mov.l @(0xfff80644),r1 ; =0xffffa810             | 1016: mov.l   px_FASTAT, r1
+FFF805D8  6010       mov.b @r1,r0                                     | 1017: mov.b   @r1, r0
+FFF805DA  600C       extu.b r0,r0                                     | 1018: extu.b  r0, r0
+FFF805DC  8810       cmp/eq #16,r0                                    | 1019: cmp/eq  #16, r0
+FFF805DE  8901       bt 0xfff805e4                                    | 1020: bt      px_clear
+FFF805E0  E010       mov #16,r0                                       | 1021: mov     #16, r0                         ; FASTAT = 0x10 (clear ROMAE / EEP flags, keep CMDLK)
+FFF805E2  2100       mov.b r0,@r1                                     | 1022: mov.b   r0, @r1
+FFF805E4  E050       mov #80,r0                                       | 1024: mov     #80, r0                         ; 0x50 status register clear @RA
+FFF805E6  2C00       mov.b r0,@r12                                    | 1025: mov.b   r0, @r12
+FFF805E8  D417       mov.l @(0xfff80648),r4 ; =0x000030d4             | 1026: mov.l   px_NOTIFY_TMO, r4
+FFF805EA  D518       mov.l @(0xfff8064c),r5 ; =0x0000c350             | 1027: mov.l   px_NOTIFY_CAP, r5
+FFF805EC  B052       bsr 0xfff80694                                   | 1028: bsr     wait_frdy
+FFF805EE  0009       nop                                              | 1029: nop
+FFF805F0  D110       mov.l @(0xfff80634),r1 ; =0xffffa900             | 1030: mov.l   px_FSTATR0, r1
+FFF805F2  6010       mov.b @r1,r0                                     | 1031: mov.b   @r1, r0
+FFF805F4  600C       extu.b r0,r0                                     | 1032: extu.b  r0, r0
+FFF805F6  C880       tst #0x80,r0                                     | 1033: tst     #0x80, r0
+FFF805F8  8B04       bf 0xfff80604                                    | 1034: bf      px_cleared_rdy
+FFF805FA  BFBD       bsr 0xfff80578                                   | 1035: bsr     fcu_reset                       ; FRDY=0 after a status clear: FCU is wedged, reset + re-notify
+FFF805FC  0009       nop                                              | 1036: nop
+FFF805FE  D80E       mov.l @(0xfff80638),r8 ; =0x00003005             | 1037: mov.l   px_E_EXIT_RESET, r8
+FFF80600  A003       bra 0xfff8060a                                   | 1038: bra     px_aa00
+FFF80602  0009       nop                                              | 1039: nop
+FFF80604  C870       tst #0x70,r0                                     | 1041: tst     #0x70, r0
+FFF80606  8900       bt 0xfff8060a                                    | 1042: bt      px_aa00
+FFF80608  D80D       mov.l @(0xfff80640),r8 ; =0x00003006             | 1043: mov.l   px_E_EXIT_LOCKED, r8
+FFF8060A  BF97       bsr 0xfff8053c                                   | 1045: bsr     pe_aa00
+FFF8060C  0009       nop                                              | 1046: nop
+FFF8060E  2008       tst r0,r0                                        | 1047: tst     r0, r0
+FFF80610  8902       bt 0xfff80618                                    | 1048: bt      px_fentry_ok
+FFF80612  2888       tst r8,r8                                        | 1049: tst     r8, r8
+FFF80614  8B00       bf 0xfff80618                                    | 1050: bf      px_fentry_ok
+FFF80616  D80F       mov.l @(0xfff80654),r8 ; =0x00003007             | 1051: mov.l   px_E_EXIT_FENTRY, r8
+FFF80618  D10A       mov.l @(0xfff80644),r1 ; =0xffffa810             | 1053: mov.l   px_FASTAT, r1
+FFF8061A  6010       mov.b @r1,r0                                     | 1054: mov.b   @r1, r0
+FFF8061C  600C       extu.b r0,r0                                     | 1055: extu.b  r0, r0
+FFF8061E  2008       tst r0,r0                                        | 1056: tst     r0, r0
+FFF80620  8902       bt 0xfff80628                                    | 1057: bt      px_done
+FFF80622  2888       tst r8,r8                                        | 1058: tst     r8, r8
+FFF80624  8B00       bf 0xfff80628                                    | 1059: bf      px_done
+FFF80626  D80C       mov.l @(0xfff80658),r8 ; =0x00003008             | 1060: mov.l   px_E_EXIT_FASTAT, r8
+FFF80628  6083       mov r8,r0                                        | 1062: mov     r8, r0
+FFF8062A  69F6       mov.l @r15+,r9                                   | 1063: mov.l   @r15+, r9
+FFF8062C  68F6       mov.l @r15+,r8                                   | 1064: mov.l   @r15+, r8
+FFF8062E  4F26       lds.l @r15+,pr                                   | 1065: lds.l   @r15+, pr
+FFF80630  000B       rts                                              | 1066: rts
+FFF80632  0009       nop                                              | 1067: nop
+FFF80634  FFFFA900   (data)                                           | 1069: px_FSTATR0:     .long   0xFFFFA900
+FFF80638  00003005   (data)                                           | 1070: px_E_EXIT_RESET: .long  E_EXIT_RESET
+FFF8063C  FFFFA902   (data)                                           | 1071: px_FENTRYR:     .long   0xFFFFA902
+FFF80640  00003006   (data)                                           | 1072: px_E_EXIT_LOCKED: .long E_EXIT_LOCKED
+FFF80644  FFFFA810   (data)                                           | 1073: px_FASTAT:      .long   0xFFFFA810
+FFF80648  000030D4   (data)                                           | 1074: px_NOTIFY_TMO:  .long   NOTIFY_TMO
+FFF8064C  0000C350   (data)                                           | 1075: px_NOTIFY_CAP:  .long   NOTIFY_CAP
+FFF80650  0000AA00   (data)                                           | 1076: px_AA00:        .long   0x0000AA00
+FFF80654  00003007   (data)                                           | 1077: px_E_EXIT_FENTRY: .long E_EXIT_FENTRY
+FFF80658  00003008   (data)                                           | 1078: px_E_EXIT_FASTAT: .long E_EXIT_FASTAT
+FFF8065C  FFF807D0   (data)                                           | 1079: px_STICKY:      .long   fw_sticky
+FFF80660  4F22       sts.l pr,@-r15                                   | 1084: sts.l   pr, @-r15
+FFF80662  BF61       bsr 0xfff80528                                   | 1085: bsr     fw_note                         ; record FSTATR1 errors before FRESET clears them (G4)
+FFF80664  0009       nop                                              | 1086: nop
+FFF80666  D106       mov.l @(0xfff80680),r1 ; =0xffffa906             | 1087: mov.l   fr_FRESETR, r1
+FFF80668  D006       mov.l @(0xfff80684),r0 ; =0x0000cc01             | 1088: mov.l   fr_CC01, r0
+FFF8066A  2101       mov.w r0,@r1                                     | 1089: mov.w   r0, @r1
+FFF8066C  D407       mov.l @(0xfff8068c),r4 ; =0x000000fa             | 1090: mov.l   fr_HOLD, r4
+FFF8066E  D508       mov.l @(0xfff80690),r5 ; =0x00004e20             | 1091: mov.l   fr_CAP, r5
+FFF80670  B042       bsr 0xfff806f8                                   | 1092: bsr     wait_cmt
+FFF80672  0009       nop                                              | 1093: nop
+FFF80674  D102       mov.l @(0xfff80680),r1 ; =0xffffa906             | 1094: mov.l   fr_FRESETR, r1
+FFF80676  D004       mov.l @(0xfff80688),r0 ; =0x0000cc00             | 1095: mov.l   fr_CC00, r0
+FFF80678  2101       mov.w r0,@r1                                     | 1096: mov.w   r0, @r1
+FFF8067A  4F26       lds.l @r15+,pr                                   | 1097: lds.l   @r15+, pr
+FFF8067C  000B       rts                                              | 1098: rts
+FFF8067E  0009       nop                                              | 1099: nop
+FFF80680  FFFFA906   (data)                                           | 1101: fr_FRESETR:     .long   0xFFFFA906
+FFF80684  0000CC01   (data)                                           | 1102: fr_CC01:        .long   0x0000CC01
+FFF80688  0000CC00   (data)                                           | 1103: fr_CC00:        .long   0x0000CC00
+FFF8068C  000000FA   (data)                                           | 1104: fr_HOLD:        .long   RESET_HOLD
+FFF80690  00004E20   (data)                                           | 1105: fr_CAP:         .long   RESET_CAP
+FFF80694  4F22       sts.l pr,@-r15                                   | 1111: sts.l   pr, @-r15
+FFF80696  2F86       mov.l r8,@-r15                                   | 1112: mov.l   r8, @-r15
+FFF80698  2F96       mov.l r9,@-r15                                   | 1113: mov.l   r9, @-r15
+FFF8069A  2FA6       mov.l r10,@-r15                                  | 1114: mov.l   r10, @-r15
+FFF8069C  2FB6       mov.l r11,@-r15                                  | 1115: mov.l   r11, @-r15
+FFF8069E  6A43       mov r4,r10                                       | 1116: mov     r4, r10                         ; timeout
+FFF806A0  6B53       mov r5,r11                                       | 1117: mov     r5, r11                         ; iterations left
+FFF806A2  E800       mov #0,r8                                        | 1118: mov     #0, r8                          ; elapsed counts
+FFF806A4  D112       mov.l @(0xfff806f0),r1 ; =0xfffec00a             | 1119: mov.l   wf_CM1CNT, r1
+FFF806A6  6911       mov.w @r1,r9                                     | 1120: mov.w   @r1, r9
+FFF806A8  699D       extu.w r9,r9                                     | 1121: extu.w  r9, r9                          ; last sample
+FFF806AA  D112       mov.l @(0xfff806f4),r1 ; =0xffffa900             | 1123: mov.l   wf_FSTATR0, r1
+FFF806AC  6010       mov.b @r1,r0                                     | 1124: mov.b   @r1, r0
+FFF806AE  C880       tst #0x80,r0                                     | 1125: tst     #0x80, r0
+FFF806B0  8B16       bf 0xfff806e0                                    | 1126: bf      wf_ready
+FFF806B2  B035       bsr 0xfff80720                                   | 1127: bsr     cb_kick
+FFF806B4  0009       nop                                              | 1128: nop
+FFF806B6  D10E       mov.l @(0xfff806f0),r1 ; =0xfffec00a             | 1129: mov.l   wf_CM1CNT, r1
+FFF806B8  6211       mov.w @r1,r2                                     | 1130: mov.w   @r1, r2
+FFF806BA  622D       extu.w r2,r2                                     | 1131: extu.w  r2, r2
+FFF806BC  6323       mov r2,r3                                        | 1132: mov     r2, r3
+FFF806BE  3398       sub r9,r3                                        | 1133: sub     r9, r3
+FFF806C0  633D       extu.w r3,r3                                     | 1134: extu.w  r3, r3                          ; delta mod 2^16
+FFF806C2  383C       add r3,r8                                        | 1135: add     r3, r8
+FFF806C4  6923       mov r2,r9                                        | 1136: mov     r2, r9
+FFF806C6  38A2       cmp/hs r10,r8                                    | 1137: cmp/hs  r10, r8                         ; T = elapsed >= timeout
+FFF806C8  8903       bt 0xfff806d2                                    | 1138: bt      wf_timeout
+FFF806CA  4B10       dt r11                                           | 1139: dt      r11
+FFF806CC  8901       bt 0xfff806d2                                    | 1140: bt      wf_timeout
+FFF806CE  AFEC       bra 0xfff806aa                                   | 1141: bra     wf_loop
+FFF806D0  0009       nop                                              | 1142: nop
+FFF806D2  D108       mov.l @(0xfff806f4),r1 ; =0xffffa900             | 1144: mov.l   wf_FSTATR0, r1                  ; one last look, so a just-finished command is not reset
+FFF806D4  6010       mov.b @r1,r0                                     | 1145: mov.b   @r1, r0
+FFF806D6  C880       tst #0x80,r0                                     | 1146: tst     #0x80, r0
+FFF806D8  8B02       bf 0xfff806e0                                    | 1147: bf      wf_ready
+FFF806DA  E001       mov #1,r0                                        | 1148: mov     #1, r0
+FFF806DC  A001       bra 0xfff806e2                                   | 1149: bra     wf_ret
+FFF806DE  0009       nop                                              | 1150: nop
+FFF806E0  E000       mov #0,r0                                        | 1152: mov     #0, r0
+FFF806E2  6BF6       mov.l @r15+,r11                                  | 1154: mov.l   @r15+, r11
+FFF806E4  6AF6       mov.l @r15+,r10                                  | 1155: mov.l   @r15+, r10
+FFF806E6  69F6       mov.l @r15+,r9                                   | 1156: mov.l   @r15+, r9
+FFF806E8  68F6       mov.l @r15+,r8                                   | 1157: mov.l   @r15+, r8
+FFF806EA  4F26       lds.l @r15+,pr                                   | 1158: lds.l   @r15+, pr
+FFF806EC  000B       rts                                              | 1159: rts
+FFF806EE  0009       nop                                              | 1160: nop
+FFF806F0  FFFEC00A   (data)                                           | 1162: wf_CM1CNT:      .long   0xFFFEC00A
+FFF806F4  FFFFA900   (data)                                           | 1163: wf_FSTATR0:     .long   0xFFFFA900
+FFF806F8  D108       mov.l @(0xfff8071c),r1 ; =0xfffec00a             | 1167: mov.l   wc_CM1CNT, r1
+FFF806FA  6211       mov.w @r1,r2                                     | 1168: mov.w   @r1, r2
+FFF806FC  622D       extu.w r2,r2                                     | 1169: extu.w  r2, r2                          ; last
+FFF806FE  E300       mov #0,r3                                        | 1170: mov     #0, r3                          ; elapsed
+FFF80700  6611       mov.w @r1,r6                                     | 1172: mov.w   @r1, r6
+FFF80702  666D       extu.w r6,r6                                     | 1173: extu.w  r6, r6
+FFF80704  6763       mov r6,r7                                        | 1174: mov     r6, r7
+FFF80706  3728       sub r2,r7                                        | 1175: sub     r2, r7
+FFF80708  677D       extu.w r7,r7                                     | 1176: extu.w  r7, r7
+FFF8070A  337C       add r7,r3                                        | 1177: add     r7, r3
+FFF8070C  6263       mov r6,r2                                        | 1178: mov     r6, r2
+FFF8070E  3342       cmp/hs r4,r3                                     | 1179: cmp/hs  r4, r3
+FFF80710  8901       bt 0xfff80716                                    | 1180: bt      wc_ret
+FFF80712  4510       dt r5                                            | 1181: dt      r5
+FFF80714  8BF4       bf 0xfff80700                                    | 1182: bf      wc_loop
+FFF80716  000B       rts                                              | 1184: rts
+FFF80718  0009       nop                                              | 1185: nop
+FFF8071A  0000       (pad)                                            | 1186: .align  4
+FFF8071C  FFFEC00A   (data)                                           | 1187: wc_CM1CNT:      .long   0xFFFEC00A
+FFF80720  4F22       sts.l pr,@-r15                                   | 1191: sts.l   pr, @-r15
+FFF80722  D003       mov.l @(0xfff80730),r0 ; =0xfff80df0             | 1192: mov.l   kk_CALLBACK, r0
+FFF80724  400B       jsr @r0                                          | 1193: jsr     @r0
+FFF80726  0009       nop                                              | 1194: nop
+FFF80728  4F26       lds.l @r15+,pr                                   | 1195: lds.l   @r15+, pr
+FFF8072A  000B       rts                                              | 1196: rts
+FFF8072C  0009       nop                                              | 1197: nop
+FFF8072E  0000       (pad)                                            | 1198: .align  4
+FFF80730  FFF80DF0   (data)                                           | 1199: kk_CALLBACK:    .long   0xFFF80DF0
+FFF80734  D103       mov.l @(0xfff80744),r1 ; =0xfffc1400             | 1205: mov.l   rf_RCCR, r1
+FFF80736  6012       mov.l @r1,r0                                     | 1206: mov.l   @r1, r0
+FFF80738  CB08       or #0x8,r0                                       | 1207: or      #8, r0
+FFF8073A  2102       mov.l r0,@r1                                     | 1208: mov.l   r0, @r1
+FFF8073C  6012       mov.l @r1,r0                                     | 1209: mov.l   @r1, r0                         ; read back
+FFF8073E  000B       rts                                              | 1210: rts
+FFF80740  0009       nop                                              | 1211: nop
+FFF80742  0000       (pad)                                            | 1212: .align  4
+FFF80744  FFFC1400   (data)                                           | 1213: rf_RCCR:        .long   0xFFFC1400
+FFF80748  4F22       sts.l pr,@-r15                                   | 1218: sts.l   pr, @-r15
+FFF8074A  2F86       mov.l r8,@-r15                                   | 1219: mov.l   r8, @-r15
+FFF8074C  2F96       mov.l r9,@-r15                                   | 1220: mov.l   r9, @-r15
+FFF8074E  2FA6       mov.l r10,@-r15                                  | 1221: mov.l   r10, @-r15
+FFF80750  6843       mov r4,r8                                        | 1222: mov     r4, r8                          ; pointer
+FFF80752  6953       mov r5,r9                                        | 1223: mov     r5, r9
+FFF80754  4919       shlr8 r9                                         | 1224: shlr8   r9                              ; pages left
+FFF80756  EA40       mov #64,r10                                      | 1226: mov     #64, r10                        ; 64 longs per page
+FFF80758  6086       mov.l @r8+,r0                                    | 1228: mov.l   @r8+, r0
+FFF8075A  88FF       cmp/eq #-1,r0                                    | 1229: cmp/eq  #-1, r0
+FFF8075C  8B08       bf 0xfff80770                                    | 1230: bf      vf_bad
+FFF8075E  4A10       dt r10                                           | 1231: dt      r10
+FFF80760  8BFA       bf 0xfff80758                                    | 1232: bf      vf_long
+FFF80762  BFDD       bsr 0xfff80720                                   | 1233: bsr     cb_kick
+FFF80764  0009       nop                                              | 1234: nop
+FFF80766  4910       dt r9                                            | 1235: dt      r9
+FFF80768  8BF5       bf 0xfff80756                                    | 1236: bf      vf_page
+FFF8076A  E000       mov #0,r0                                        | 1237: mov     #0, r0
+FFF8076C  A001       bra 0xfff80772                                   | 1238: bra     vf_ret
+FFF8076E  0009       nop                                              | 1239: nop
+FFF80770  E001       mov #1,r0                                        | 1241: mov     #1, r0
+FFF80772  6AF6       mov.l @r15+,r10                                  | 1243: mov.l   @r15+, r10
+FFF80774  69F6       mov.l @r15+,r9                                   | 1244: mov.l   @r15+, r9
+FFF80776  68F6       mov.l @r15+,r8                                   | 1245: mov.l   @r15+, r8
+FFF80778  4F26       lds.l @r15+,pr                                   | 1246: lds.l   @r15+, pr
+FFF8077A  000B       rts                                              | 1247: rts
+FFF8077C  0009       nop                                              | 1248: nop
+FFF8077E  E301       mov #1,r3                                        | 1254: mov     #1, r3
+FFF80780  4318       shll8 r3                                         | 1255: shll8   r3                              ; 0x100
+FFF80782  6044       mov.b @r4+,r0                                    | 1257: mov.b   @r4+, r0
+FFF80784  6154       mov.b @r5+,r1                                    | 1258: mov.b   @r5+, r1
+FFF80786  3100       cmp/eq r0,r1                                     | 1259: cmp/eq  r0, r1
+FFF80788  8B04       bf 0xfff80794                                    | 1260: bf      ve_bad
+FFF8078A  4310       dt r3                                            | 1261: dt      r3
+FFF8078C  8BF9       bf 0xfff80782                                    | 1262: bf      ve_loop
+FFF8078E  E000       mov #0,r0                                        | 1263: mov     #0, r0
+FFF80790  000B       rts                                              | 1264: rts
+FFF80792  0009       nop                                              | 1265: nop
+FFF80794  E001       mov #1,r0                                        | 1267: mov     #1, r0
+FFF80796  000B       rts                                              | 1268: rts
+FFF80798  0009       nop                                              | 1269: nop
+FFF8079A  E301       mov #1,r3                                        | 1273: mov     #1, r3
+FFF8079C  4318       shll8 r3                                         | 1274: shll8   r3                              ; 0x100
+FFF8079E  6054       mov.b @r5+,r0                                    | 1276: mov.b   @r5+, r0
+FFF807A0  88FF       cmp/eq #-1,r0                                    | 1277: cmp/eq  #-1, r0
+FFF807A2  8B04       bf 0xfff807ae                                    | 1278: bf      sf_no
+FFF807A4  4310       dt r3                                            | 1279: dt      r3
+FFF807A6  8BFA       bf 0xfff8079e                                    | 1280: bf      sf_loop
+FFF807A8  E000       mov #0,r0                                        | 1281: mov     #0, r0
+FFF807AA  000B       rts                                              | 1282: rts
+FFF807AC  0009       nop                                              | 1283: nop
+FFF807AE  E001       mov #1,r0                                        | 1285: mov     #1, r0
+FFF807B0  000B       rts                                              | 1286: rts
+FFF807B2  0009       nop                                              | 1287: nop
+FFF807B4  D408       mov.l @(0xfff807d8),r4 ; =0x002faf08             | 1336: mov.l   eh_TMO, r4
+FFF807B6  D509       mov.l @(0xfff807dc),r5 ; =0x00bebc20             | 1337: mov.l   eh_CAP, r5
+FFF807B8  BF6C       bsr 0xfff80694                                   | 1338: bsr     wait_frdy
+FFF807BA  0009       nop                                              | 1339: nop
+FFF807BC  2008       tst r0,r0                                        | 1340: tst     r0, r0
+FFF807BE  8901       bt 0xfff807c4                                    | 1341: bt      eh_ready
+FFF807C0  BF4E       bsr 0xfff80660                                   | 1342: bsr     fcu_freset                      ; command never finished: stop it (records FSTATR1 first)
+FFF807C2  0009       nop                                              | 1343: nop
+FFF807C4  BEBA       bsr 0xfff8053c                                   | 1345: bsr     pe_aa00                         ; read mode (harmless if already there)
+FFF807C6  0009       nop                                              | 1346: nop
+FFF807C8  AFFE       bra 0xfff807c8                                   | 1348: bra     eh_spin                         ; no watchdog kick from here on: reset outside P/E
+FFF807CA  0009       nop                                              | 1349: nop
+FFF807CC  FFF807B4   (data)                                           | 1352: .long   exc_entry                       ; 4  general illegal instruction
+FFF807D0  00000000   (data)                                           | 1354: .long   0                               ; 5  (reserved vector, never fetched): FSTATR1 error latch, see fw_note
+FFF807D4  FFF807B4   (data)                                           | 1355: .long   exc_entry                       ; 6  slot illegal instruction
+FFF807D8  002FAF08   (data)                                           | 1356: eh_TMO:         .long   ERASE_TMO               ; 7  (reserved vector): literal for exc_entry
+FFF807DC  00BEBC20   (data)                                           | 1357: eh_CAP:         .long   ERASE_CAP               ; 8  (reserved vector): literal for exc_entry
+FFF807E0  FFF807B4   (data)                                           | 1358: .long   exc_entry                       ; 9  CPU address error
+FFF807E4  FFF807B4   (data)                                           | 1359: .long   exc_entry                       ; 10 DMAC address error
+FFF807E8  FFF807B4   (data)                                           | 1360: .long   exc_entry                       ; 11 NMI
+FFF807EC  FFF807B4   (data)                                           | 1361: .long   exc_entry                       ; 12 user break
+FFF807F0  FFF807B4   (data)                                           | 1362: .long   exc_entry                       ; 13 FPU
+FFF807F4  FFF807B4   (data)                                           | 1363: .long   exc_entry                       ; 14 H-UDI
+FFF807F8  FFF807B4   (data)                                           | 1364: .long   exc_entry                       ; 15 register bank overflow
+FFF807FC  FFF807B4   (data)                                           | 1365: .long   exc_entry                       ; 16 register bank underflow
+
+; symbols
+;   FFF80000  hdr
+;   FFF8001C  blob_size_field
+;   FFF80020  cksum_field
+;   FFF80024  ent_init
+;   FFF8002A  ent_deinit
+;   FFF80030  ent_erase
+;   FFF80036  ent_write
+;   FFF80038  common
+;   FFF80078  c_init
+;   FFF80080  c_deinit
+;   FFF80088  c_erase
+;   FFF80090  c_write
+;   FFF80094  c_done
+;   FFF8009E  c_fw
+;   FFF800A0  c_store
+;   FFF800C0  cm_VBR
+;   FFF800C4  cm_E_FCU_FW
+;   FFF800C8  op_init
+;   FFF8010C  oi_ret
+;   FFF80112  op_deinit
+;   FFF8012C  od_ret
+;   FFF80134  od_FENTRYR
+;   FFF80138  oi_PROBE_PE
+;   FFF8013C  op_erase
+;   FFF80140  erase_r8r9
+;   FFF80160  oe_have_size
+;   FFF801AC  oe_fail_exit
+;   FFF801B0  oe_ret
+;   FFF801B8  oe_BLK8K
+;   FFF801BC  oe_BLK64K
+;   FFF801C0  oe_ERASE_TMO
+;   FFF801C4  oe_ERASE_CAP
+;   FFF801C8  oe_E_VERIFY_ERASE
+;   FFF801CC  op_write
+;   FFF80222  ow_blank
+;   FFF80246  ow_word
+;   FFF80280  ow_fail_exit
+;   FFF80284  ow_ret
+;   FFF8028C  ow_E_DATAPTR
+;   FFF80290  ow_RAM_LO
+;   FFF80294  ow_RAM_LAST
+;   FFF80298  ow_E_NOT_BLANK
+;   FFF8029C  ow_WORDS
+;   FFF802A0  ow_PROG_TMO
+;   FFF802A4  ow_PROG_CAP
+;   FFF802A8  ow_E_VERIFY_PROG
+;   FFF802AC  pe_finish
+;   FFF802BC  pe_fail
+;   FFF802C2  pf_ready
+;   FFF802C6  pf_leave
+;   FFF802D2  pf_flush
+;   FFF802E0  pf_E_CMD_TMO
+;   FFF802E4  pf_E_ALIGN
+;   FFF802E8  pf_PE_OFFSET
+;   FFF802EC  chk_range
+;   FFF80316  cr_ret
+;   FFF8031C  cr_E_HARD
+;   FFF80320  cr_HARD_LO
+;   FFF80324  cr_HARD_HI
+;   FFF80328  cr_E_POLICY
+;   FFF8032C  cr_POLICY_LO
+;   FFF80330  cr_POLICY_HI
+;   FFF80334  chk_selfsum
+;   FFF8033A  cs_loop
+;   FFF8034A  cs_ret
+;   FFF80350  cs_BASE
+;   FFF80354  cs_NLONGS
+;   FFF80358  cs_E_SELFSUM
+;   FFF8035C  chk_ramcopy
+;   FFF80388  rc_ret
+;   FFF8038E  rc_cmp
+;   FFF8039C  rc_cret
+;   FFF803A0  rc_WDTPTR
+;   FFF803A4  rc_WDT_RAM
+;   FFF803A8  rc_E_WDTPTR
+;   FFF803AC  rc_E_RAMCOPY
+;   FFF803B0  rc_TICK_ROM
+;   FFF803B4  rc_WDT_ROM
+;   FFF803B8  chk_cb_ptr
+;   FFF803C4  cp_ret
+;   FFF803C8  cp_CALLBACK
+;   FFF803CC  cp_E_CALLBACK
+;   FFF803D0  chk_clock
+;   FFF803E2  ck_ret
+;   FFF803E8  ck_PBCDR
+;   FFF803EC  ck_E_CLOCK
+;   FFF803F0  chk_cmt1
+;   FFF8040A  cm_spin
+;   FFF80414  cm_fail
+;   FFF8041A  cm_ok
+;   FFF80420  cm_CMT
+;   FFF80424  cm_E_CMT
+;   FFF80428  cm_SPIN
+;   FFF8042C  chk_fcu_idle
+;   FFF8045E  fi_ret
+;   FFF80464  fi_E_NOT_IDLE
+;   FFF80468  fi_MASK
+;   FFF8046C  fi_WANT
+;   FFF80470  fi_ROMMAT
+;   FFF80474  pe_enter_notify
+;   FFF80498  pn_entered
+;   FFF804C8  pn_ready
+;   FFF804E2  pn_ok
+;   FFF804E4  pn_ret
+;   FFF804EC  pn_E_FENTRY_SET
+;   FFF804F0  pn_PBAN
+;   FFF804F4  pn_E_NOTIFY_TMO
+;   FFF804F8  pn_E_NOTIFY_ERR
+;   FFF804FC  cmd_status
+;   FFF8051A  cd_ok
+;   FFF80520  cd_FPESTAT
+;   FFF80524  cd_E_CMD
+;   FFF80528  fw_note
+;   FFF80536  fn_ret
+;   FFF8053C  pe_aa00
+;   FFF80556  pe_leave
+;   FFF80568  pl_busy
+;   FFF80572  pl_ret
+;   FFF80578  fcu_reset
+;   FFF80590  fr_fail
+;   FFF80598  fr_ret
+;   FFF8059E  pe_exit
+;   FFF805BA  px_ready
+;   FFF805D0  px_inpe
+;   FFF805E4  px_clear
+;   FFF80604  px_cleared_rdy
+;   FFF8060A  px_aa00
+;   FFF80618  px_fentry_ok
+;   FFF80628  px_done
+;   FFF80634  px_FSTATR0
+;   FFF80638  px_E_EXIT_RESET
+;   FFF8063C  px_FENTRYR
+;   FFF80640  px_E_EXIT_LOCKED
+;   FFF80644  px_FASTAT
+;   FFF80648  px_NOTIFY_TMO
+;   FFF8064C  px_NOTIFY_CAP
+;   FFF80650  px_AA00
+;   FFF80654  px_E_EXIT_FENTRY
+;   FFF80658  px_E_EXIT_FASTAT
+;   FFF8065C  px_STICKY
+;   FFF80660  fcu_freset
+;   FFF80680  fr_FRESETR
+;   FFF80684  fr_CC01
+;   FFF80688  fr_CC00
+;   FFF8068C  fr_HOLD
+;   FFF80690  fr_CAP
+;   FFF80694  wait_frdy
+;   FFF806AA  wf_loop
+;   FFF806D2  wf_timeout
+;   FFF806E0  wf_ready
+;   FFF806E2  wf_ret
+;   FFF806F0  wf_CM1CNT
+;   FFF806F4  wf_FSTATR0
+;   FFF806F8  wait_cmt
+;   FFF80700  wc_loop
+;   FFF80716  wc_ret
+;   FFF8071C  wc_CM1CNT
+;   FFF80720  cb_kick
+;   FFF80730  kk_CALLBACK
+;   FFF80734  rom_cache_flush
+;   FFF80744  rf_RCCR
+;   FFF80748  verify_ff
+;   FFF80756  vf_page
+;   FFF80758  vf_long
+;   FFF80770  vf_bad
+;   FFF80772  vf_ret
+;   FFF8077E  verify_eq
+;   FFF80782  ve_loop
+;   FFF80794  ve_bad
+;   FFF8079A  src_all_ff
+;   FFF8079E  sf_loop
+;   FFF807AE  sf_no
+;   FFF807B4  exc_entry
+;   FFF807C4  eh_ready
+;   FFF807C8  eh_spin
+;   FFF807CC  vec_tab
+;   FFF807D0  fw_sticky
+;   FFF807D8  eh_TMO
+;   FFF807DC  eh_CAP
+;   FFF80800  blob_end
