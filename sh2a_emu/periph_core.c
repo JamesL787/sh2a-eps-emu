@@ -227,11 +227,28 @@ static inline i64 mtu_period(pm_t *p, int ch, int *clr) {
     return v;
 }
 static void mtu_tlp_invalidate(pm_t *p) { for (int i = 0; i < 8; i++) { p->ch[i].tl_ok = 0; p->ch[i].P_ok = 0; } }
+/* CCLR=011/111 synchronous clearing outside the MT0 carrier group (periph.py MTUChannel._sync_period): the counter
+   clears whenever another channel of the MT0-4 sync group (MTSYR, §16.2.14) clears on its own TGR compare.
+   APPROXIMATION, as in Python: the master's period in this channel's ticks, phase not tracked; no master = free run. */
+static i64 mtu_sync_period(pm_t *p, int ch) {
+    static const int sb[5] = {0, 1, 2, 6, 7};
+    if (ch > 4 || !((p->sy01234 >> sb[ch]) & 1)) return 0x10000;
+    for (int j = 0; j < 5; j++) {
+        if (j == ch || !((p->sy01234 >> sb[j]) & 1)) continue;
+        int cc = (p->ch[j].cr >> 5) & 7; if (j == 1 || j == 2) cc &= 3;
+        int g = cc == 1 ? 0 : cc == 2 ? 1 : cc == 5 ? 2 : cc == 6 ? 3 : -1;
+        if (g < 0) continue;
+        i64 num = ((i64)p->ch[j].gr[g] + 1) * mtu_tick_len(p, j), tl = mtu_tick_len(p, ch);
+        if (num % tl) { strict(p, "MT%d sync-clear by MT%d: period ratio not integral", ch, j); return 0x10000; }
+        return num / tl < 0x10000 ? num / tl : 0x10000;
+    }
+    return 0x10000;
+}
 static i64 mtu_period_raw(pm_t *p, int ch, int *clr) {
     mch_t *c = &p->ch[ch]; int cclr = (c->cr >> 5) & 7;
     if (ch == 1 || ch == 2) cclr &= 3;
     int g = cclr == 1 ? 0 : cclr == 2 ? 1 : cclr == 5 ? 2 : cclr == 6 ? 3 : -1;
-    if (cclr == 3 || cclr == 7) { strict(p, "MT%d CCLR=%d synchronous clearing not modeled", ch, cclr); *clr = -1; return 0x10000; }
+    if (cclr == 3 || cclr == 7) { *clr = -1; return mtu_sync_period(p, ch); }
     *clr = g;
     if (g < 0) return 0x10000;
     return (i64)c->gr[g] + 1;
@@ -435,7 +452,13 @@ static int mtu_tioc0a(pm_t *p) {
     return mode == 1 ? 0 : mode == 2 ? 1 : init ^ (int)(matches & 1);
 }
 static void mtu_set_run(pm_t *p) {
-    i64 now = now_(p); mtu_invalidate(p);
+    i64 now = now_(p);
+    /* Channels that follow the MT0 carrier (mtu_synced) are not advanced on their own. When a TSTR write stops or
+       starts them together with MT0, take their counter from the carrier law as it was before the write, so they do
+       not fall back to their own (non-normal / sync-clear) mode for the time they were synced. */
+    int was_syn[8] = {0}; u32 syn_cnt[8] = {0};
+    for (int i = 2; i < 7; i++) if (i != 5 && p->ch[i].running && mtu_synced(p, i)) { was_syn[i] = 1; syn_cnt[i] = mtu_cnt_synced(p, i, now); }
+    mtu_invalidate(p);
     if (!p->ch[0].running && (p->str01234 & 1)) { p->cg_last = now; p->cg_origin = now; }
     static const int a1[5][2] = {{0, 0}, {1, 1}, {2, 2}, {3, 6}, {4, 7}}, a2[2][2] = {{6, 6}, {7, 7}};
     for (int q = 0; q < 7; q++) {
@@ -443,7 +466,8 @@ static void mtu_set_run(pm_t *p) {
         u32 sreg = q < 5 ? p->str01234 : p->str67;
         mch_t *c = &p->ch[i]; int r = (sreg >> bit) & 1;
         if (r != c->running) {
-            mch_advance(p, i, now); c->running = r; c->t0 = now; c->frac = 0;
+            if (was_syn[i]) c->cnt = syn_cnt[i]; else mch_advance(p, i, now);
+            c->running = r; c->t0 = now; c->frac = 0;
             if (r && !mtu_synced(p, i)) { int clr; mtu_tick_len(p, i); mtu_period(p, i, &clr); }
         }
     }

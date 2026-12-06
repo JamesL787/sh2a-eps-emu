@@ -256,6 +256,49 @@ def test_mtu2_synchronous_clear_and_adc_trigger():
         assert cpu.read(0xFFFF8406, 2) == 1
 
 
+def test_mtu_synchronous_clear_outside_carrier_group():
+    for c_periph in (False, True):
+        with patch.object(periph, "C_PERIPH", c_periph), patch.object(periph, "FAST_READS", False):
+            cpu = sh2a.CPU()
+            machine = periph.Machine(cpu)
+        for addr, size, value in (
+            (0xFFFF8380, 1, 0x20), (0xFFFF8388, 2, 9),   # MT1 clears on GRA = 9 (period 10)
+            (0xFFFF8400, 1, 0x60),                       # MT2 CCLR=3: cleared with the sync group
+            (0xFFFF8281, 1, 0x06), (0xFFFF8280, 1, 0x06), # synchronize and start MT1/MT2
+        ):
+            assert cpu.write(addr, size, value) == 0
+        cpu.s.cycles = 12
+        machine.sync()
+        assert cpu.read(0xFFFF8386, 2) == 2 and cpu.read(0xFFFF8406, 2) == 2, c_periph
+        assert cpu.write(0xFFFF8280, 1, 0) == 0                     # stop both (the CCP kernel does this)
+        cpu.s.cycles = 20
+        machine.sync()
+        assert cpu.read(0xFFFF8406, 2) == 2, c_periph
+
+
+def test_mtu_carrier_synced_channel_stops_with_mt0():
+    """MT2 follows the MT0 carrier (CCLR=3, SYNC0+SYNC2, MT0 CCLR=6) in PWM mode 1, which the emulator models only
+    through the carrier law; one TSTR write stops both (as the CCP kernel's timer init does). The stopped MT2 keeps
+    the carrier-law count of the stop instant, in both backends, with no strict error."""
+    for c_periph in (False, True):
+        with patch.object(periph, "C_PERIPH", c_periph), patch.object(periph, "FAST_READS", False):
+            cpu = sh2a.CPU()
+            machine = periph.Machine(cpu)
+        for addr, size, value in (
+            (0xFFFF8300, 1, 0xC0), (0xFFFF830E, 2, 9),   # MT0 clears on TGRD = 9 (period 10)
+            (0xFFFF8400, 1, 0x60), (0xFFFF8401, 1, 0x02), # MT2 CCLR=3, PWM mode 1
+            (0xFFFF8281, 1, 0x05), (0xFFFF8280, 1, 0x05), # synchronize and start MT0/MT2
+        ):
+            assert cpu.write(addr, size, value) == 0
+        cpu.s.cycles = 13
+        machine.sync()
+        assert cpu.read(0xFFFF8306, 2) == 3 and cpu.read(0xFFFF8406, 2) == 3, c_periph
+        assert cpu.write(0xFFFF8280, 1, 0) == 0
+        cpu.s.cycles = 40
+        machine.sync()
+        assert cpu.read(0xFFFF8306, 2) == 3 and cpu.read(0xFFFF8406, 2) == 3, c_periph
+
+
 def test_register_db_loads():
     db = periph.load_regdb()
     assert len(db) > 1000 and all(0xFF000000 <= a for a in list(db)[:50])

@@ -573,17 +573,25 @@ class MTU(Device):
     def _buf_active(self):
         return self.ch[0].running and self._synced(3) and self._synced(4) and self._cpwm()
     def _set_run(self):
-        now = self.m.now(); self.invalidate()
+        now = self.m.now()
+        # channels that follow the MT0 carrier are not advanced on their own: when this write stops or starts them
+        # together with MT0, take their counter from the carrier law as it was before the write
+        syn = {i: self._cnt_synced(i, now) for i in (2, 3, 4, 6) if self.ch[i].running and self._synced(i)}
+        self.invalidate()
         if not self.ch[0].running and (self.str01234 & 1): self.cg_last = now; self.cg_origin = now
         for i, bit in ((0, 0), (1, 1), (2, 2), (3, 6), (4, 7)):
             c = self.ch[i]; r = bool((self.str01234 >> bit) & 1)
             if r != c.running:
-                c.advance(now); c.running = r; c.t0 = now; c.frac = 0
+                if i in syn: c.cnt = syn[i]
+                else: c.advance(now)
+                c.running = r; c.t0 = now; c.frac = 0
                 if r and not self._synced(i): c.tick_len(); c.period()  # validate config at start (strict)
         for i, bit in ((6, 6), (7, 7)):
             c = self.ch[i]; r = bool((self.str67 >> bit) & 1)
             if r != c.running:
-                c.advance(now); c.running = r; c.t0 = now; c.frac = 0
+                if i in syn: c.cnt = syn[i]
+                else: c.advance(now)
+                c.running = r; c.t0 = now; c.frac = 0
                 if r and not self._synced(i): c.tick_len(); c.period()
     def read(self, a, n):
         self.advance(self.m.now())
