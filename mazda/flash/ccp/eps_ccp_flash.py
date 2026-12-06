@@ -5,7 +5,7 @@ Read CCP_ROUTE.md first. This file has NO CAN backend: it talks to an abstract T
 --transport factory it only prints the frame plan, produced by running against kernel_model.py.
 
   eps_ccp_flash.py plan    --base BASE --target PATCHED --unit-dump DUMP [--sum-neutral --skip-block 0x30000]
-  eps_ccp_flash.py restore --patched PATCHED --unit-dump DUMP            (plan for writing DUMP back)
+  eps_ccp_flash.py restore --patched PATCHED --unit-dump DUMP --current-dump NOW   (plan for writing DUMP back)
   eps_ccp_flash.py neutral BASE PATCHED OUT [--skip-block 0x30000]      (write a sum-neutral image)
   ... --execute --transport pkg.module:factory                           (emulator only, next phase)
 
@@ -98,6 +98,9 @@ class NoResponse(CcpError):
 
 class FatalStop(Exception):
   """Stop now and keep the ECU powered: a human has to look."""
+
+
+INDIRECT_LO, INDIRECT_HI = 0x5FC00, 0x5FE00   # app SET_MTA here yields a RAM pointer (table ends at 0x5FDEF)
 
 
 def check_flash_range(lo, size=1):
@@ -286,7 +289,10 @@ class Ccp:
     fresh SET_MTA at the current offset (UPLOAD post-increments MTA0, so it is never retried in place)."""
     out = bytearray()
     while len(out) < n:
-      a = addr + len(out)
+      want = addr + len(out)
+      # Never SET_MTA into the app's indirection window: start below it and read through (the first call and every
+      # restart after a lost frame). The bytes before `want` are read again and dropped.
+      a = INDIRECT_LO - PAGE if INDIRECT_LO <= want < INDIRECT_HI else want
       self.set_mta(a)
       if verify_mta:
         got = self.read_mta0()
@@ -294,11 +300,15 @@ class Ccp:
           raise RefuseError(f'MTA0 read back {got:#x} after SET_MTA {a:#x}: address translation active '
                             '(app alias 0x10000-0x3FFFF -> 0x5xxxx needs CAL unlocked; never SET_MTA into '
                             '0x5FC00-0x5FDEF in the app)')
+      skip = want - a
       try:
         while len(out) < n:
-          k = min(5, n - len(out))
+          k = min(5, skip) if skip else min(5, n - len(out))
           d = self.xfer([UPLOAD, 0, k], retries=1)
-          out += d[3:3 + k]
+          if skip:
+            skip -= k
+          else:
+            out += d[3:3 + k]
       except NoResponse:
         continue
     return bytes(out)
@@ -487,8 +497,7 @@ class Flasher:
         pages = sorted(set(self._diff_pages(lo, size) + [lo, lo + size - PAGE]))
       seen = set()
       for p in pages:
-        a = p if not (0x5FC00 <= p < 0x5FE00) else 0x5FB00   # never SET_MTA into the indirection table
-        data = self.ccp.upload_seq(a, p + PAGE - a)[-PAGE:]
+        data = self.ccp.upload_seq(p, PAGE)      # upload_seq keeps SET_MTA out of the indirection table
         if data == self.src[p:p + PAGE] and data == self.dst[p:p + PAGE]:
           continue
         if data == self.src[p:p + PAGE]:
@@ -801,7 +810,10 @@ def main(argv=None):
       p.add_argument('--target', required=True)
     else:
       p.add_argument('--patched', required=True, help='image currently on the ECU')
-    p.add_argument('--unit-dump', required=True, help='two-pass verified CCP dump of THIS unit')
+      p.add_argument('--current-dump', required=True,
+                     help='two-pass verified CCP dump of THIS unit as it is now (must hold --patched)')
+    p.add_argument('--unit-dump', required=True, help='two-pass verified CCP dump of THIS unit'
+                   + (' before it was patched (the image to write back)' if name == 'restore' else ''))
     p.add_argument('--sum-neutral', action='store_true')
     p.add_argument('--skip-block', action='append')
     p.add_argument('--precheck', choices=('pages', 'full'), default='pages')
@@ -830,9 +842,8 @@ def main(argv=None):
     if a.sum_neutral or a.skip_block:
       dst = sum_neutral(src, dst, _blocks(a.skip_block))
   else:
-    src, dst = rd(a.patched), dump
-    dump_for_check = src         # in restore the ECU holds `patched`; dst is the unit's own original dump
-    dump = dump_for_check
+    # The ECU should hold `patched`; that is checked against a dump of the unit as it is now, never assumed.
+    src, dst, dump = rd(a.patched), dump, rd(a.current_dump)
   opts = Options(precheck=a.precheck, race_entry=a.race_entry)
   if not a.execute:
     dry_run(src, dst, dump, opts, verbose=a.verbose)

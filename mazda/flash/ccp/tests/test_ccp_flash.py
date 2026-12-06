@@ -374,3 +374,60 @@ def test_power_loss_between_blocks_plain_image_hangs(base, auth):
   # plain 3-block image: 0 entry erase, 1..n1 pages 0x10000, n1+1 erase 0x30000 -> sum no longer matches
   ecu, out = _interrupt(base, auth, base, _pages(auth, 0x10000) + 1, 'loss_before')
   assert out == 'app_hang'
+
+
+def _drop_upload_in_window(lo, hi, which='cro'):
+  """Lose the first UPLOAD (request or reply) issued while MTA0 is inside [lo, hi), tracked from the CROs."""
+  st = {'mta': None, 'done': False, 'drop_reply': False}
+
+  def cro(i, d):
+    if d[0] == F.SET_MTA:
+      st['mta'] = int.from_bytes(d[4:8], 'big')
+    elif d[0] == F.UPLOAD and st['mta'] is not None:
+      at = st['mta']
+      st['mta'] += d[2]
+      if not st['done'] and lo <= at < hi:
+        st['done'] = True
+        if which == 'cro':
+          return True
+        st['drop_reply'] = True
+    return False
+
+  def dto(i, d):
+    if st['drop_reply']:
+      st['drop_reply'] = False
+      return True
+    return False
+  return st, cro, dto
+
+
+@pytest.mark.parametrize('which', ['cro', 'dto'])
+@pytest.mark.parametrize('lo', [0x5FC00, 0x5FC80, 0x5FDE8])
+def test_lost_upload_inside_indirection_window_restarts_outside(base, neutral, which, lo):
+  """A lost UPLOAD while reading through 0x5FC00-0x5FDFF must not restart with a SET_MTA into that window (the app
+  turns it into a RAM pointer and the read-back check refuses)."""
+  ecu = km.EcuModel(base)
+  st, cro, dto = _drop_upload_in_window(lo, lo + 5, which)
+  bus = km.ModelBus(ecu, drop_cro=cro, drop_dto=dto)
+  rep, ecu, _ = run(base, neutral, base, ecu=ecu, bus=bus, opts=F.Options(precheck='full'))
+  assert st['done'], 'the drop never triggered: the test does not exercise the window'
+  assert rep.done and bytes(ecu.flash) == neutral and not ecu.violations
+  # Only the app translates addresses. Once the kernel runs (from the first CLEAR_MEMORY) a SET_MTA to a page in
+  # 0x5FC00-0x5FDFF is the real flash address and is how those pages are programmed.
+  cros = [d for _, a, d in bus.sent if a == F.CRO_ID]
+  in_app = cros[:next(i for i, d in enumerate(cros) if d[0] == F.CLEAR_MEMORY)]
+  assert not any(d[0] == F.SET_MTA and F.INDIRECT_LO <= int.from_bytes(d[4:8], 'big') < F.INDIRECT_HI for d in in_app)
+
+
+def test_restore_cli_needs_the_current_dump(base, neutral, tmp_path, capsys):
+  p = {}
+  for name, img in (('orig', base), ('patched', neutral)):
+    p[name] = tmp_path / (name + '.bin')
+    p[name].write_bytes(img)
+  with pytest.raises(SystemExit):
+    F.main(['restore', '--patched', str(p['patched']), '--unit-dump', str(p['orig'])])
+  # the unit still holds the original image: a restore plan must refuse, not assume the unit matches --patched
+  with pytest.raises(F.RefuseError):
+    F.main(['restore', '--patched', str(p['patched']), '--unit-dump', str(p['orig']), '--current-dump', str(p['orig'])])
+  assert F.main(['restore', '--patched', str(p['patched']), '--unit-dump', str(p['orig']),
+                 '--current-dump', str(p['patched'])]) == 0

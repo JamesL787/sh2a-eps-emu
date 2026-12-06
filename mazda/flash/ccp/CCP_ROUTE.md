@@ -338,7 +338,8 @@ Order of work: (a) relinked driver + emulator ROM P/E mode + full UDS download i
   last, recovers a lost reply by reading MTA0, verifies each page, reads back every changed page, verifies every
   region at the end; PROGRAM 0 only with `end_session=True` (tolerates the double DTO). Re-running it resumes from whatever state it
   finds.
-- Restore = `restore --patched P --unit-dump D`: writes the unit's own dump back.
+- Restore = `restore --patched P --unit-dump D --current-dump NOW`: writes the unit's own dump back. NOW is a fresh
+  dump of the unit as it is; the plan refuses unless it holds P on every region it will rewrite.
 - `--dry-run` (default) prints the frame plan by running against `kernel_model.py`. `--execute --transport
   mod:factory` is for the emulator; there is no CAN backend in the file.
 
