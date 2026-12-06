@@ -1,5 +1,6 @@
 # Never commit firmware, dumps, logs or outputs
 *.bin
+!mazda/flash/driver/flashdrv.bin
 *.rwd
 *.chip
 *.hex
@@ -12,6 +13,7 @@ out/
 *.dylib
 *.so
 __pycache__/
+.pytest_cache/
 .venv/
 .DS_Store
 *.dylib
