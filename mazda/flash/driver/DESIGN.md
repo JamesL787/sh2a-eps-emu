@@ -5,15 +5,15 @@ Target: Renesas SH72A0 (SH-2A), boot KJ01-3210X-A-00, app KSD5-3210X-C-00. The d
 run in this repository's emulator against the real KJ01 boot (`../integration/uds/RESULTS.md`); sections 1-9 were
 written before that run and section 10 lists what it checked. Tags: **[read]** seen in the stock image (sha256
 a7cb3861...) or the Renesas manual R01UH0164EJ0100, **[tested]** checked by a script, **[inferred]** reasoning.
-An independent review of the driver source found nothing critical or high; its fixes are pending and will follow
-as a separate commit.
+An independent review of the driver source found nothing critical or high; it and a review against the hardware
+manual led to v1.2, described in section 12, which is current where sections 1-11 (written for v1.0) disagree.
 
 ## 1. Result
 
 | item | value |
 |---|---|
 | design | B: new driver linked for 0xFFF80000 (fixed address), assembled here (`flashdrv.s` -> `sh2asm.py`) |
-| `flashdrv.bin` | 0x7D4 bytes (limit 0x800), header `01 00 50 22`, entries init 0xFFF80024, deinit 0xFFF8002A, erase 0xFFF80030, write 0xFFF80036, checksum long +0x20 (sum of all longs = 0) [tested] |
+| `flashdrv.bin` | v1.2: 0x800 bytes (the limit, no margin left), sha256 `cabd6ea9...`, v1.0 was 0x7D4; header `01 00 50 22`, entries init 0xFFF80024, deinit 0xFFF8002A, erase 0xFFF80030, write 0xFFF80036, checksum long +0x20 (sum of all longs = 0) [tested] |
 | hard range | refuses anything not fully inside 0x8000..0x5FFFF, error 0x2001, no FCU access [tested in sim] |
 | default policy | refuses anything not fully inside 0xC000..0x5FFFF, error 0x2002 (CCP kernel block 0x8000-0xBFFF kept) [tested in sim] |
 | PBAN | 10 (0x0A), gated by a PBCDR check at init [read + tested in sim] |
@@ -207,8 +207,116 @@ Run with the real KJ01 boot image, driver downloaded over UDS exactly as the too
 | `flashdrv.s` | driver source |
 | `sh2asm.py` | two-pass assembler + disassembler for the plain SH-2 subset; enforces nop delay slots and literal widths |
 | `test_sh2asm.py` | assembler/disassembler self-test (policy checks need no input; image and listing checks need SH2A_IMAGE / MAZDA_LISTING) |
-| `test_build.py` | `flashdrv.bin` and `flashdrv.lst` equal a fresh build; `selfcheck.py` passes (no input) |
-| `build.py` | builds `flashdrv.bin` and `flashdrv.lst` (address, bytes, disassembly of the final bytes, source line, symbols) |
-| `flashdrv.bin`, `flashdrv.lst` | output |
+| `test_build.py` | every variant rebuilds to its `SHA256SUMS` entry; committed `.bin`/`.lst` equal a fresh build; `selfcheck.py` passes for every variant (no input) |
+| `build.py` | builds every variant (`<name>.bin`, `<name>.lst`: address, bytes, disassembly of the final bytes, source line, symbols) and `SHA256SUMS` |
+| `flashdrv.bin`, `flashdrv_guard.bin`, `.lst` | committed output; the diagnostic and product-MAT variants are built on demand (`python3 build.py`) |
+| `SHA256SUMS` | sha256 of all eleven variants; the same values are `eps_vbf.DRIVER_ALLOW` |
 | `selfcheck.py` | static checks on the bytes (header, entries, size, checksum, reachability, branch/literal targets, whitelist, callback-only jsr, range constants, every word accounted for) |
-| `sim_driver.py` | pre-emulator bench: SH-2 subset interpreter + strict FCU/CMT/RCCR model + boot wrappers, 43 scenarios (needs SH2A_IMAGE) |
+| `sim_driver.py` | pre-emulator bench: SH-2 subset interpreter + strict FCU/CMT/RCCR model + boot wrappers, 109 scenarios (needs SH2A_IMAGE; 108 without `FLASHDRV_V10`, a v1.0 build for the G2 hazard case) |
+
+## 12. Review fixes: v1.1 (code review) and v1.2 (hardware manual review)
+
+Sections 1-11 describe v1.0; where they disagree with this section, this section is current. All variants come from
+`flashdrv.s` through build-time defines (`build.py`, `.if/.elif/.else/.endif`; switched-off lines become blank so the
+listing line numbers match the source). Marker long at +0x14 names the variant; version long +0x18 = 0x00010200.
+
+| file | size | sha256 | role |
+|---|---|---|---|
+| `flashdrv.bin` | 0x800 | `cabd6ea99e61190171e4c219c5f1c35d241284c700788b57010a71730ab6073f` | production ('ZPFD') |
+| `flashdrv_guard.bin` | 0x704 | `acab5e39b6da69602c3a2c3cad75818350d3bfebb41282b05c4bb4978fa0fcd1` | guard ('ZPFG'): init also erases 0x50000; **no write** |
+| `flashdrv_diag_s1..s7.bin` | 0x420-0x560 | `SHA256SUMS` | init-only stage K ('ZPD1'..'ZPD7'); no erase/write code |
+| `flashdrv_diag_pim07.bin` / `pim08` | 0x4C0 | `SHA256SUMS` | init passes only if the device name is R5F72A07 / R5F72A08 ('ZPP7', 'ZPP8') |
+
+The same sha256 values are the flasher's allow-list (`../container/eps_vbf.py` `DRIVER_ALLOW`, L4);
+`test_build.py` and `../container/test_review_fixes.py` fail if a rebuild changes a byte.
+
+### 12.1 v1.1 (code review)
+
+- **L1** [tested in sim]: every FRESET goes through `fcu_reset` = `fcu_freset`, re-enter, re-notify PBAN 10, AA00.
+  If the re-notification fails, a second plain FRESET leaves FENTRYR 0 (un-notified) and the error is returned; the
+  flasher then demands a reset before resuming (`22 D100` = 01, see `../container/README.md`). `fcu_recover` is gone.
+- **L3** [tested in sim]: `chk_cmt1` polls at most `CMT_SPIN` = 4000 times (<= 6 ms at 20 MHz), far below any watchdog.
+- **M1** guard variant [tested in sim, model and emulator]: after a clean init probe, init erases and blank-checks
+  0x50000 through the normal erase checks. No data-flash access, so "Writ" is untouched however it ends. Used only
+  when a resume finds valid marker words over damaged content (container README, M1).
+- **M3** diagnostic ladder [tested in sim, model and emulator]: `flashdrv_diag_sK` returns 0 right after init stage K
+  (1 selfsum, 2 callback pointer, 3 FCU idle, 4 RAM copy, 5 clock, 6 CMT1, 7 ROM P/E entry + exit without
+  notification); the production driver is stage 8 (adds the notification). There is no way to read the driver error
+  word back over UDS (the boot has no RAM read; `35` uploads only table ranges of code flash), so the first variant
+  whose `31 01 03 01` gets NRC 0x22 names the failing stage.
+- **L2** (not fixed in the driver): `op_write` programs any blank page in the window. A `34`/`36` without an FF00 in
+  the same session never sets "Writ". The flasher covers it (12.2, G6): it never sends a `34` to a block it has not
+  FF00'd in the same boot session. No space is left in the driver for an erased-block table.
+- **L6 / tRESW2** (open): the FRESET hold is 200 us (`RESET_HOLD` 250 CMT1 counts). The manual gives no value for
+  tRESW2 (only tRESW = 100 us for RESET#, p.1095); the stock CCP kernel holds about 20 us (0x98E2-0x98EE). Kept at
+  200 us; listed as an open question in `../FIRST_CONTACT.md` (cannot be checked offline or in the emulator).
+
+### 12.2 v1.2 (hardware manual review)
+
+- **G2, NMI / CPU exception during P/E** [read + tested in sim]. The boot never loads VBR (no `ldc ..,vbr` below
+  0x8000), so VBR = 0 and every vector is fetched from ROM, which reads as ROMAE while FENTRYR != 0 (manual p.917,
+  979). SR.I = 15 does not mask NMI or CPU exceptions. v1.2: the prologue saves VBR and loads VBR = `vec_tab` - 16
+  (RAM, inside the blob); `c_done` restores the caller's VBR on every return path (the only return path). Vectors
+  4, 6, 9-16 (illegal / slot illegal instruction, CPU / DMAC address error, NMI, UBC, FPU, H-UDI, register bank
+  over/underflow) all point at `exc_entry`. Slots 5, 7, 8 are reserved vectors and hold the FSTATR1 latch and two
+  literals. Vectors 17/18 (DIVS/DIVU) are not covered: there is no divide in the driver or in the boot callback
+  code (0x4A58-0x4BDB, 0x22EE-0x2359) [read]; the table ends at the blob end, so a divide exception would fetch a
+  word from RAM past the driver. `exc_entry` never returns: it waits for FRDY with the watchdog callback (erase
+  timeout), FRESETs on timeout, writes AA00, then spins in `bra .` without kicking, so the watchdog resets the MCU
+  with the FCU in read mode and no command running. The unit is then as after a power loss at that point ("Writ" is
+  set by the boot before any erase). The stock CCP kernel sets VBR = 0x8000, its own ROM table (0x8804-0x880A,
+  0x88B4-0x88BA), i.e. it relies on masking and on NMI being unused [read].
+  Sim: v1.0 with an NMI injected during an erase fails with a ROM vector read in P/E mode (the hazard); v1.2 with
+  each of the ten vectors during erase, program and a hung erase: RAM vector, command finished (or FRESET for the
+  hung one), FENTRYR 0, spin (30/30). `Machine.call` checks VBR is the caller's after every call of every scenario.
+  NMI pin wiring on the PCB remains unknown. The emulator cannot inject an NMI; it ran v1.2's `stc/ldc vbr` in every
+  flash.
+- **G4 / G7, FSTATR1 FCUERR / FRDTCT / FRCRCT** [tested in sim]. Manual p.922/956: on any of these the FCU firmware
+  must be copied again; FRESET clears FSTATR1. The driver cannot re-copy (the boot's `fcu_init` 0x4E38 does it at
+  reset). v1.2: `fw_note` reads FSTATR1 & 0x83 and latches any bit in `fw_sticky` (vector-5 slot, 0 as built, so the
+  self checksum still holds at the one init per download). It runs at entry and exit of every call, after every
+  notification (G7: before any erase/program command) and inside `fcu_freset` before CC01, so an FRESET never hides
+  the evidence. Any latched bit: the call returns **0x3009** (`E_FCU_FW`), every later call of this driver session
+  returns 0x3009 at entry without touching the FCU, and any later notification is treated as failed (so a reset path
+  ends with FENTRYR 0 and no further command). The boot turns 0x3009 into NRC 0x22 (init) or 0x72 (erase/write),
+  like any other error; the flasher stops on it and resumes only after a reset (`22 D100` = 01), which re-runs
+  `fcu_init` and copies the firmware again. Sim: FCUERR after erase, FCUERR with a hung erase (latched before the
+  FRESET), FRDTCT after program, FCUERR after the notification (no erase command issued), FSTATR1 set at entry.
+  The emulator's FCU model keeps FSTATR1 at 0, so it cannot show this.
+- **Device name** [tested in sim; emulator stops on the read]: `flashdrv_diag_pim07` / `pim08` run stages 1-3
+  (FENTRYR == 0 proven), then EEPMAT (0xFFFFAB00) = B301, read the 8-byte device name at 0x80100000, EEPMAT = B300
+  before anything else, and return 0 only if the name is "R5F72A07" / "R5F72A08" (else 0x1007). No erase/write
+  code. NRC 0x22 on both = some other name, or EEPRE gating the read. The emulator does not model the product MAT and
+  stops on the read; the variant reaches it in read mode with nothing else touched.
+- **Size**: v1.2 adds about 200 bytes. Recovered by sharing one erase/program tail (`pe_finish`/`pe_fail`), shared
+  literal pools, a register-relative `chk_cmt1`, one compare loop in `chk_ramcopy`, immediates for 0x100 / 54 / 194 /
+  AA01, `ent_write` falling into `common`, and by leaving the write path out of the guard variant and erase/write out
+  of the diagnostic variants. Production is exactly 0x800. Any further addition needs a trade.
+
+Open points from the manual review that nothing here can settle:
+- The part is an R5F72A07. R01UH0164EJ0100 lists only the 256 KB and 512 KB parts, so the erase-block map and the
+  P/E timings used here are assumed from the 512 KB part (Fig. 24.2, Table 30.25). The PIM variants read the device
+  name, and `../FIRST_CONTACT.md` steps 7-8 check neighbours after each erase.
+- tRESW2 (FRESET hold) is unspecified; 200 us is a choice.
+- 100 program/erase cycles per block are guaranteed (p.1109). The flasher counts them per unit and refuses past 90.
+
+### 12.3 Selfcheck additions
+
+Rule 9 (variants): production must contain the erase (`mov #32,r0`) and program (`mov #-24,r0`) command bytes and
+the range constants; guard has no program command; diagnostic and PIM variants have neither and no 0xC000; the
+product-MAT constants appear only in PIM variants. Rule 10 (VBR): exactly two `ldc ..,vbr` and one `stc vbr`; the
+prologue's VBR table lies in the blob; vectors 4, 6, 9-16 point at one handler; the handler path has no rts/rte and
+ends in `bra .`. All eleven binaries PASS.
+
+### 12.4 Re-validation
+
+- `build.py`, `test_sh2asm.py`, `selfcheck.py` x 11 PASS, `sim_driver.py` 109/109 [tested].
+- Emulator, real KJ01 boot, strict FCU model, v1.2 driver and the fixed flasher [tested;
+  `../integration/uds/RESULTS.md` step 8]: stock -> target sha 2838bc3c and target -> stock sha a7cb3861
+  (`--lock-bits unlocked`); `driver_checks.py` D1-D6 as for v1.0 (D4 refusals 7F 31 31 / 72 with zero driver FCU
+  writes; D6 FRDY timeout on erase and program -> 0x3004 with FRESET, re-enter, PBAN 10 re-notified; lock bit ->
+  0x91A0, next block erases); diagnostic ladder 8/8, diag s7 FF00 -> 7F 31 72 with Writ set, L5 release ->
+  application; guard resume, guard-erase cut at 200 ms and first-FF00 cut at 74.5 ms (Writ-less window) all stay in
+  the boot and resume to target; M4 crash loop 10/10 + 10/10 entries and a full recovery flash. The emulator cannot
+  inject NMI, keeps FSTATR1 at 0 and does not model the product MAT, so G2, G4 and the device-name check rest on the
+  sim alone.

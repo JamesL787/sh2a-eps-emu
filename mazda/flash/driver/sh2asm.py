@@ -116,6 +116,10 @@ class Assembler:
             return [0x0002 | self.reg(o[1]) << 8]
         if mn == 'ldc' and len(o) == 2 and ol[1] == 'sr':
             return [0x400E | self.reg(o[0]) << 8]
+        if mn == 'stc' and len(o) == 2 and ol[0] == 'vbr':          # 0000nnnn00100010
+            return [0x0022 | self.reg(o[1]) << 8]
+        if mn == 'ldc' and len(o) == 2 and ol[1] == 'vbr':          # 0100mmmm00101110
+            return [0x402E | self.reg(o[0]) << 8]
         if mn == 'sts.l' and ol[0] == 'pr':
             m = re.fullmatch(r'@-(r\d+)', ol[1]);  assert m
             return [0x4022 | self.reg(m.group(1)) << 8]
@@ -300,6 +304,7 @@ def disasm1(w, pc, mem=None):
     if hi == 0:
         lo = w & 0xFF
         if lo == 0x02: return f'stc sr,{R(n)}', info
+        if lo == 0x22: return f'stc vbr,{R(n)}', info
         if lo == 0x29: return f'movt {R(n)}', info
         if d4 in (0xC, 0xD, 0xE): return f'mov.{"bwl"[d4-0xC]} @(r0,{R(m)}),{R(n)}', info
         if d4 in (0x4, 0x5, 0x6): return f'mov.{"bwl"[d4-4]} {R(m)},@(r0,{R(n)})', info
@@ -319,6 +324,7 @@ def disasm1(w, pc, mem=None):
         if lo == 0x22: return f'sts.l pr,@-{R(n)}', info
         if lo == 0x26: return f'lds.l @{R(n)}+,pr', info
         if lo == 0x0E: return f'ldc {R(n)},sr', info
+        if lo == 0x2E: return f'ldc {R(n)},vbr', info
         if lo == 0x0B: info['delayed'] = True; info['call_reg'] = n; return f'jsr @{R(n)}', info
         if lo == 0x2B: info['delayed'] = True; info['jump_reg'] = n; return f'jmp @{R(n)}', info
     if hi == 5: return f'mov.l @({d4*4},{R(m)}),{R(n)}', info
