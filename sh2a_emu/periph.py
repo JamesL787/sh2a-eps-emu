@@ -308,9 +308,28 @@ class MTUChannel:
         cclr = (self.cr >> 5) & 7
         if self.ch in (1, 2): cclr &= 3
         g = {1: "A", 2: "B", 5: "C", 6: "D"}.get(cclr)
-        if cclr in (3, 7): raise StrictStop(f"MT{self.ch} CCLR={cclr} synchronous clearing not modeled")
+        if cclr in (3, 7): return self._sync_period(), None
         if g is None: return 0x10000, None
         return self.gr[g] + 1, g
+    SYNC_BIT = {0: 0, 1: 1, 2: 2, 3: 6, 4: 7}
+    def _sync_period(self):
+        """CCLR=011/111 synchronous clearing (§16.2.14 MTSYR): this counter clears whenever another channel of the
+        MT0-4 sync group clears on its own TGR compare.  APPROXIMATION: modeled as the master's period converted to
+        this channel's ticks (exact when both counters start together via MTCSYSTR/MTSTR and the ratio is integral);
+        the phase of the master clear is not tracked.  No master in the group -> free-run 0x10000."""
+        mtu = self.mtu; sy = mtu.sy01234
+        b = self.SYNC_BIT.get(self.ch)
+        if b is None or not (sy >> b) & 1:
+            return 0x10000
+        for j, bj in self.SYNC_BIT.items():
+            if j == self.ch or not (sy >> bj) & 1: continue
+            c = mtu.ch[j]; cc = (c.cr >> 5) & 7
+            if j in (1, 2): cc &= 3
+            if cc in (1, 2, 5, 6):
+                Pm, _ = c.period(); num = Pm * c.tick_len(); tl = self.tick_len()
+                if num % tl: raise StrictStop(f"MT{self.ch} sync-clear by MT{j}: period ratio not integral")
+                return min(num // tl, 0x10000)
+        return 0x10000
     def advance(self, now):
         if not self.running:
             self.t0 = now; return
