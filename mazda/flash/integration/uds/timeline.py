@@ -38,7 +38,7 @@ def main(argv=None):
     C.U.EpsFlasher  # noqa
     tr = T(h)
     h.run_for(1.5)
-    f = C.U.EpsFlasher(tr, log_sink=log.append)
+    f = C.U.EpsFlasher(tr, log_sink=log.append, allow_test_driver=True)
     f.flash(C.app_vbf(st, pa), drv, st, st)
     req = []
     for l in log:

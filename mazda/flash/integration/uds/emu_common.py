@@ -10,7 +10,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLASH = os.path.abspath(os.path.join(HERE, "..", ".."))             # mazda/flash
 EMU = os.path.abspath(os.path.join(FLASH, "..", ".."))              # repository root
 CONTAINER = os.path.join(FLASH, "container")
-DRIVER_BIN = os.path.join(FLASH, "driver", "flashdrv.bin")
+DRIVER_DIR = os.path.join(FLASH, "driver")
+DRIVER_BIN = os.path.join(DRIVER_DIR, "flashdrv.bin")
 WORK = os.path.join(HERE, "work")
 
 sys.path.insert(0, os.path.join(EMU, "sh2a_emu"))
@@ -56,11 +57,21 @@ def app_vbf(src, dst):
 
 def stub_vbf():
     blob = stub_driver.build(); stub_driver.check(blob)
-    return V.build_driver_vbf(blob, part="EMU-STUB")
+    return V.build_driver_vbf(blob, part="EMU-STUB", test_only=True)     # test-only, never hardware
 
 
 def real_driver_vbf():
     return V.build_driver_vbf(open(DRIVER_BIN, "rb").read())
+
+
+def variant_vbf(name):
+    """../../driver/<name>.bin (flashdrv_guard; the diagnostic variants after `python3 build.py`), allow-listed."""
+    p = os.path.join(DRIVER_DIR, name + ".bin")
+    if not os.path.exists(p):
+        sys.path.insert(0, DRIVER_DIR)
+        import build
+        return V.build_driver_vbf(build.build(name)[0])
+    return V.build_driver_vbf(open(p, "rb").read())
 
 
 def lock_bits(spec):
@@ -92,6 +103,7 @@ class EmuTransport(U.Transport):
         self.h = h
         self.t = h.transport(rx_ids)
         self.sent = 0
+        self.hardware = False
 
     def send(self, arb_id, data):
         self.sent += 1
@@ -121,8 +133,8 @@ def flash(h, src, dst, drv_vbf, log=None, allow_resume=False, cf_gap_s=0.001, fr
     """Run EpsFlasher.flash on the harness. Returns (flasher, transport). `src` is also the target dump."""
     tr = EmuTransport(h)
     lines = []
-    f = U.EpsFlasher(tr, log_sink=(log or lines.append), frames=frames, cf_gap_s=cf_gap_s)
+    f = U.EpsFlasher(tr, log_sink=(log or lines.append), frames=frames, cf_gap_s=cf_gap_s, allow_test_driver=True)
     if settle and h.now() < settle:
         h.run_for(settle - h.now())
-    f.flash(app_vbf(src, dst), drv_vbf, src, src, allow_resume=allow_resume)
+    f.flash(app_vbf(src, dst), drv_vbf, src, src, allow_resume=allow_resume, guard_driver_vbf=variant_vbf("flashdrv_guard"))
     return f, tr

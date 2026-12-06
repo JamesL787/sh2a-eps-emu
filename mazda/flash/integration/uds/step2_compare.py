@@ -60,7 +60,7 @@ def main(argv=None):
     ml = []
     m = boot_model.BootModel(st)
     m.advance(1.5)
-    f = C.U.EpsFlasher(m, log_sink=ml.append)
+    f = C.U.EpsFlasher(m, log_sink=ml.append, allow_test_driver=True)
     f.flash(vbf, drv, st, st)
     # emulator
     el = []

@@ -116,10 +116,11 @@ def main(argv=None):
     drv = C.stub_vbf() if a.driver == "stub" else C.real_driver_vbf()
     h.use_companion = True          # the reflashed target image boots normally after 11 01
     log = []
-    f = C.U.EpsFlasher(tr, log_sink=log.append)
+    f = C.U.EpsFlasher(tr, log_sink=log.append, allow_test_driver=True)
     err = None
     try:
-        f.flash(C.app_vbf(C.stock(), C.patched()), drv, C.stock(), C.stock(), allow_resume=True)
+        f.flash(C.app_vbf(C.stock(), C.patched()), drv, C.stock(), C.stock(), allow_resume=True, recovered=True,
+                guard_driver_vbf=C.variant_vbf("flashdrv_guard"))
         f.check_after(f"KSD5-3210X-{C.TARGET_PN}-00", wait_s=5.0)
     except Exception as e:
         err = f"{type(e).__name__}: {e}"

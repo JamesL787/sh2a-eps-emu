@@ -108,12 +108,13 @@ def patched_flasher():
     return C.U
 
 
-def run_flasher(h, tr, src, tgt, drv, allow_resume, flasher_mod):
+def run_flasher(h, tr, src, tgt, drv, allow_resume, flasher_mod, recovered=False):
     log = []
-    f = flasher_mod.EpsFlasher(tr, log_sink=log.append)
+    f = flasher_mod.EpsFlasher(tr, log_sink=log.append, allow_test_driver=True)
     err = None
     try:
-        f.flash(C.app_vbf(src, tgt), drv, src, src, allow_resume=allow_resume)
+        f.flash(C.app_vbf(src, tgt), drv, src, src, allow_resume=allow_resume, recovered=recovered,
+                guard_driver_vbf=C.variant_vbf("flashdrv_guard"))
         f.check_after(f"KSD5-3210X-{C.TARGET_PN}-00", wait_s=5.0)
     except Exception as e:
         err = f"{type(e).__name__}: {str(e)[:300]}"
@@ -403,7 +404,7 @@ def frame_times(driver):
         def send(self, arb_id, data):
             out.append((round(h.now(), 6), data[0]))
             super().send(arb_id, data)
-    C.U.EpsFlasher(T(h), log_sink=None).flash(C.app_vbf(src, tgt), drv, src, src)
+    C.U.EpsFlasher(T(h), log_sink=None, allow_test_driver=True).flash(C.app_vbf(src, tgt), drv, src, src)
     return out
 
 

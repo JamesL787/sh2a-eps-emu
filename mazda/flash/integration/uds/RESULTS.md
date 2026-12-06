@@ -15,7 +15,8 @@ Harness: real boot block + application, strict FCU model, ext. watchdog 50 ms, t
 
 ## Critical findings
 
-1. **A guard erase that stops partway, then a cut in the Writ-less window, boots a broken application.** The boot's
+1. **A guard erase that stops partway, then a cut in the Writ-less window, boots a broken application.** (v1.0
+   flasher. Closed by the guard-first resume in step 8.) The boot's
    validity test is only 0xC000 = 4837, 0x5FFFE = B7C8/4837 and no Writ (no CRC). A constructed state (0x50000-0x57FFF
    erased, 0x5FFFE still B7C8, no Writ) is started by the real boot and resets on the external watchdog every
    72.3 ms with no CAN. It needs two faults, and the partial-erase cell state itself is not modelled [inferred].
@@ -41,6 +42,8 @@ Harness: real boot block + application, strict FCU model, ext. watchdog 50 ms, t
 | `double_fault.py` | step 5: cut during the guard erase, then cut in the resume's Writ-less window |
 | `driver_checks.py` | flash/driver/DESIGN.md section 10 checks for the real `flashdrv.bin` |
 | `step6_recovery.py` | step 6: crashing application, start-up window width, recover() + full reflash |
+| `review_checks.py` | step 8: review fixes on the real boot (`diag`, `guard`, `guardcut [DT]`, `ffcut DT`, `pim`) |
+| `review_m4.py` | step 8: crash-looping app with valid words, reset-loop entry, recover() + full flash through the guard path |
 | `run_all.sh` | step 7 |
 
 ## Step 1: stock -> patched over UDS, real boot [tested]
@@ -308,3 +311,30 @@ earlier step 6 / constructed hangs). Fix: `if self.h.now() >= deadline - 1e-12: 
 all 8 scenarios reached the target, 0 not OK. It runs under `set -euo pipefail`, and each step script exits 1 on a
 failed check, so any failure makes it exit nonzero. Rerun after the recv fix (`work/run_all_fast2.log`):
 ALL PASS again, exit 0.
+
+## Step 8: driver v1.2 and the review fixes
+
+[tested] Real KJ01 boot, strict FCU model, `--lock-bits unlocked`, driver v1.2 (`flashdrv.bin` sha cabd6ea9...,
+guard variant acab5e39...), the flasher with the review fixes (`../../container/README.md`, "Review fixes").
+
+- Step 1 again, stock -> target (2838bc3c...) -> stock (a7cb3861...): both PASS, boot block untouched, Writ cleared.
+  Fresh flash log: pre-flight `M1: ... (valid), content SSS coherent`, guard FF00 first, then `M2: neighbour ...
+  unchanged` after every FF00, 0x5FFFE read as FFFF before every later FF00, P/E cycle count per block.
+- `review_checks.py diag`: `diagnose_init` ladder 8/8 ok (s1..s7 and the production init); a raw FF00 with diag s7
+  gets `7F 31 72` with Writ set and nothing erased; after a power cycle `release_writ_unchanged` clears Writ and the
+  unchanged stock application runs.
+- `review_checks.py guard`: first fault constructed (0x50000-0x57FFF erased, 0x5FFFE still B7C8, Writ set). The
+  resume classifies SSU, takes the guard path, ends at the target with Writ cleared.
+- `review_checks.py guardcut 0.2`: power cut 200 ms into the guard driver's init erase. The unit stays in the boot;
+  a further resume reaches the target.
+- `review_checks.py ffcut 0.0745`: power cut 74.5 ms after the first FF00 of the resume, inside the Writ-less window
+  (Writ = 0 afterwards). 0x5FFFE reads FFFF, so the unit stays in the boot; a further resume reaches the target. With
+  the v1.0 flasher the same cut ran the damaged application (critical finding 1).
+- `review_m4.py`: valid-word crash-looping app, 27 watchdog resets in 2 s (72.3 ms); `02 10 02` spam into the reset
+  loop enters 10/10 at 2 ms and 10/10 at 20 ms; `recover()` then a full flash through the guard path to the target,
+  Writ cleared.
+- `step6_recovery.py --driver real --quick`: window 1.0-21.5 ms (identical to the healthy image), 3/3 entries at
+  2/10/20 ms from power-on and in the reset loop, `recover()` + reflash to the target. STEP PASS. The reflash needs
+  `recovered=True`: since L1 the flasher resumes only after a reset or right after `recover()`.
+- Not shown by the emulator: NMI during P/E and FSTATR1 error bits (its FCU keeps FSTATR1 at 0); the product
+  information MAT (`pim` stops at the read). Those rest on `../../driver/sim_driver.py`.
