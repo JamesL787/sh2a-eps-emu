@@ -12,6 +12,7 @@ SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 3.0
 REQ = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 KPH = float(sys.argv[3]) if len(sys.argv) > 3 else 80.0
 T_REQ = float(os.environ.get("T_REQ", "1.5"))
+PLANT = os.environ.get("PLANT", "0") == "1"   # mz_plant: torque sensor + resolver + 0x082 angle from a steering model
 CAM_LKAS = int(os.environ.get("CAM_LKAS", "3"))   # 0x485 CAM_SETTINGS LKAS field (b2 bits 3:1); -1 = do not send
 HERE = os.path.dirname(os.path.abspath(__file__))
 DBC = os.environ.get("MAZDA_DBC", "mazda_2017.dbc")   # opendbc/dbc/mazda_2017.dbc
@@ -51,8 +52,12 @@ def pack(name, vals, base=None):
 # ---------------------------------------------------------------- config mirror injection
 car = open(CAR_SRAM, "rb").read()
 HW = os.environ.get("HW", "1") == "1"   # mz_hw board models (AD1 excited sensor, SPI partner frame); HW=0 = Clarity placeholders
+PL = None
 if HW:
-    sys.path.insert(0, HERE); import mz_hw; QA = mz_hw.install(m, car)
+    sys.path.insert(0, HERE); import mz_hw
+    if PLANT:
+        import mz_plant; PL = mz_plant.Plant(m, KPH / 3.6, F=F)
+    QA = mz_hw.install(m, car, plant=PL)
 MIR = (0xFFF87900, 0xFFF87A00)
 def inject(bb, pc):
     for a in range(*MIR): bb.cpu.write(a, 1, car[a - 0xFFF80000])
@@ -66,6 +71,9 @@ def lkas(k, req, b1=1):   # opendbc mazdacan.create_steering_control, angle 0, E
     # when BIT_1 = 1, which the camera sends (car buffer b3 = 0x60).
     tmp = req + 2048; hi, lo, ctr = tmp >> 8, tmp & 0xFF, k % 16
     return bytes([(ctr << 4) | hi, lo, 0, b1 << 5, 0x02, 0, 0, (249 - ctr - hi - lo - (b1 << 5) - 2) % 256])
+def steer_frame(k, angle_deg=0.0):
+    d = bytearray(pack("STEER", {"STEER_ANGLE": angle_deg, "CTR": k % 16})); W = (d[2] << 7) | (d[3] >> 1)
+    d[4] = ~(((W & 0x7F00) >> 8) + W + (d[5] & 0xF)) & 0xFF; return bytes(d)
 def vehicle(name, k):
     if name == "ENGINE_DATA":   # EPS reads byte1 b1:0 as speed status (3 = valid, 0x22628); opendbc counts them in RPM
         d = bytearray(pack(name, {"SPEED": KPH, "RPM": 1500})); d[1] |= 3; return bytes(d)
@@ -73,13 +81,12 @@ def vehicle(name, k):
     if name == "CRZ_CTRL": return pack(name, {"CRZ_AVAILABLE": 1, "CRZ_ACTIVE": 1, "MSG_1": 1, "MSG_1_COPY": 1})
     if name == "STEER":     # EPS checks (0x22490): CTR (b5 high nibble) must change; CHKSUM_MAYBE (b4) =
         # ~(((W & 0x7F00) >> 8) + W + (b5 & 0xF)) & 0xFF with W = b2 << 7 | b3 >> 1 (0x3D186). Else A0D0 bits 4/5.
-        d = bytearray(pack(name, {"STEER_ANGLE": 0.0, "CTR": k % 16})); W = (d[2] << 7) | (d[3] >> 1)
-        d[4] = ~(((W & 0x7F00) >> 8) + W + (d[5] & 0xF)) & 0xFF; return bytes(d)
+        return steer_frame(k)
     if name == "CAM_SETTINGS":  # camera LKAS setting; EPS reads (b2>>1)&7 = DBC bits 17..19 -> 0xFFF8A0BE (0x21B92).
         # 3 (ILKAS_NTERVENTION_ON2=1, BIT3=1) arms the torque enable 0xFFF8A1C4 (0x240F0); 2 clears it; 0 never arms.
         v = CAM_LKAS; return pack(name, {"ILKAS_NTERVENTION_ON2": v & 1, "BIT3": (v >> 1) & 1}) if v < 4 else bytes(8)
     raise KeyError(name)
-SCHED = [("ENGINE_DATA", 0.010), ("WHEEL_SPEEDS", 0.020), ("CRZ_CTRL", 0.020), ("STEER", 0.010)]
+SCHED = [("ENGINE_DATA", 0.010), ("WHEEL_SPEEDS", 0.020), ("CRZ_CTRL", 0.020)] + ([] if PLANT else [("STEER", 0.010)])
 if CAM_LKAS >= 0: SCHED.append(("CAM_SETTINGS", 0.100))   # period assumed (camera frame)
 T0 = 0.05
 for name, per in SCHED:
@@ -123,7 +130,10 @@ if __name__ == "__main__":
     rd = lambda a, n=1: b.cpu.read(a, n)
     prev = None; step = 0.01
     for i in range(1, int(SECS / step) + 1):
+        if PL is not None:     # 0x082 from the plant's hand-side angle, one frame per 10 ms step
+            c.inject_rx([(int((i - 1) * step * F) + 1, DB["STEER"]["id"], False, False, steer_frame(i, 0.0 if os.environ.get("SAS_FREEZE") else PL.sas_deg()), "STEER")])
         b.run(10**15, int(i * step * F), on_stop=inject)
+        if PL is not None and i % 50 == 0: print("t=%.2f PLANT %s" % (i * step, PL.row()))
         if getattr(b, "reason", "").startswith("STRICT"): print("STOP", b.reason); break
         row = (rd(0xFFF85BFC), rd(0xFFF85BFE), rd(0xFFF85BFF), hex(rd(0xFFF85C61)), rd(0xFFF8504C), rd(0xFFF8A0C2),
                rd(0xFFF8A13E, 2), rd(0xFFF8A168), rd(0xFFF85C10), rd(0xFFF85C48), rd(0xFFF85C5C, 2), rd(0xFFF85008), rd(0xFFF85009))
@@ -136,5 +146,6 @@ if __name__ == "__main__":
         raw = bytes.fromhex(h); sid = (int.from_bytes(raw[:4], "big") >> 18) & 0x7FF; d = raw[6:14]
         if sid == 0x241:
             r = (be(d, 3, 12) - 2048, be(d, 39, 12) - 2048, be(d, 50, 1), be(d, 52, 1))
-            if r != last: print("t=%.3f 0x241 LKAS_REQ=%d LKAS_EFF=%d BLOCK=%d TRACK=%d" % ((t / F,) + r)); last = r
+            if r != last: print("t=%.3f 0x241 LKAS_REQ=%d LKAS_EFF=%d BLOCK=%d TRACK=%d RATE=%.2f" % ((t / F,) + r + (be(d, 23, 16) * 0.25 - 8192,))); last = r
+            if PL is not None and abs(t / F - round(t / F)) < 0.006: print("t=%.3f 0x241 RATE=%.2f deg/s" % (t / F, be(d, 23, 16) * 0.25 - 8192))
         if sid == 0x240 and t / F > SECS - 0.02: print("t=%.3f 0x240 %s" % (t / F, d.hex()))

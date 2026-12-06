@@ -56,8 +56,10 @@ class LinkVoltage:
         if self.t is not None: self.v += (tgt - self.v) * (1 - math.exp(-(now - self.t) / periph.F_SYS / tau))
         self.t = now
         return max(0x0040, min(0xFFC0, int(self.v * 256 * 65536 / 0x1E00)))
-# ch3/ch5 = H-bridge motor terminal voltages (A5FC/A5FE, x0x500>>16). Relay on: getters 0x14122/0x142D0 need each in
-# [cal 0x1D000 = 77, 0x500 - 77] and 0x1438C needs V3 + V5 = V17 +- cal 0x1D00C (114) -> complementary terminals.
+# ch3/ch5 = complementary TORQUE SENSOR main/sub (A5FC/A5FE, x0x500>>16), supplied from the relay rail (reads ~0 with
+# the relay off). Relay on: getters 0x14122/0x142D0 need each in [cal 0x1D000 = 77, 0x500 - 77] and 0x1438C needs
+# V3 + V5 = V17 +- cal 0x1D00C (114). Antisymmetric offset d (ch3 + d, ch5 - d) = driver torque: 0xFFF84284 =
+# 156 * d / 0x400 and 0x240 STEER_TORQUE_SENSOR follows (perturbation 12-05; earlier read as motor terminals).
 # Model: 50 % duty (V17/2 each, no torque). LIMIT: ignores the commanded PWM duty.
 RELAY_ON_AD0_35 = 0x7E60
 def relay_on(m): return (m.ports.dr["G"] >> 11) & (m.ports.pr["G"] >> 11) & 1
@@ -88,7 +90,7 @@ class QAPartner:
       b7 low nibble == 0xF (0x1c49c); b3..b6 = ANS[q] (0x1c4b0, compared with the MCU's own SIG(q) + T2[q]);
       sum of the 13 bytes == 0xFF (0x1c168, error counter 0xFFF8A822).
     TX (MCU -> partner, built 0x5CB40.. at 0xFFF8A840): b3 high nibble = q echoed, b4..b7 = MCU answer, b12 = ~sum
-    (not checked by this model). RX b10/b11 -> 0xFFF8A81C/D (0x5CD20) = the partner's reading of the motor terminal
+    (not checked by this model). RX b10/b11 -> 0xFFF8A81C/D (0x5CD20) = the partner's own reading of the torque-sensor
     voltages (high byte), cross-checked vs AD0 ch3/ch5 (0x5C1AC, DTC 0x1c550/0x1c53c): follow the relay model.
     RX bytes 0-2 and 8-9 are not decoded yet: car SRAM values."""
     def __init__(self, m, car):
@@ -98,7 +100,7 @@ class QAPartner:
         if len(tx) == 13 and (tx[3] >> 4) == self.ctr: self.ctr = (self.ctr + 1) % 15; self.answered += 1
         q = self.ctr
         fr = list(self.base); fr[3:7] = list(ANS[q].to_bytes(4, "big")); fr[7] = (q << 4) | 0xF
-        if relay_on(self.m): fr[10] = fr[11] = RELAY_ON_AD0_35 >> 8     # partner's own terminal-voltage reading
+        if relay_on(self.m): fr[10] = fr[11] = RELAY_ON_AD0_35 >> 8     # partner's own torque-sensor reading (rail level; no torque)
         fr[12] = (0xFF - sum(fr[:12])) & 0xFF
         ms["data"] = fr; self.frames += 1
 
@@ -118,23 +120,28 @@ def fix_pg2_fast_path(m):
     m.ports.fast_spec = fs
 
 
-def install(m, car, adc=True, spi=True):
+def install(m, car, adc=True, spi=True, plant=None):
     fix_pg2_fast_path(m)
     if adc:
         link = LinkVoltage(m)
-        # HANDS=<counts>: crude driver-hands stand-in. The stock hands-off detector (FUN_4A79C -> 0xFFF85C14 -> SM 6->3,
-        # BLOCK 2, ~2.1 s after engage) watches a motor-voltage residual 0xFFF84284 built from the 5-sample ring of ch3/ch5
-        # (0x28E76 -> 0xFFF8A7FA..) through 0xFFF8500A. Equal static ch3/ch5 = "no hands". A +-HANDS antisymmetric 2 Hz
+        # ch3/ch5 = torque sensor. Driver torque comes from `plant` (mz_plant, PLANT=1 in mz_drive). Without a plant:
+        # TQ_OFS=<raw> static torque offset; HANDS=<raw> +- 2 Hz wobble (old stand-in). The stock hands-off detector
+        # (FUN_4A79C -> 0xFFF85C14 -> SM 6->3, BLOCK 2) watches the driver-torque word 0xFFF84284 (5-sample ring of ch3/ch5,
+        # 0x28E76 -> 0xFFF8A7FA..) through 0xFFF8500A; equal static ch3/ch5 = "no hands". A +-HANDS antisymmetric 2 Hz
         # wobble (sum kept, so the phase-sum check holds) keeps it on; 256 proven to 10 s. No motor plant behind it.
-        hands = float(os.environ.get("HANDS", "0"))
+        hands = float(os.environ.get("HANDS", "0")); tq_ofs = int(os.environ.get("TQ_OFS", "0"), 0)
         def ad0(ch, now):
             if ch in (3, 5) and relay_on(m):
-                d = int(hands * math.sin(2 * math.pi * 2.0 * now / periph.F_SYS))
+                d = int(hands * math.sin(2 * math.pi * 2.0 * now / periph.F_SYS)) + tq_ofs
+                if plant is not None: d += plant.torque_raw_offset(now)
+                d = max(-RELAY_ON_AD0_35, min(0xFFC0 - RELAY_ON_AD0_35, d))
                 return RELAY_ON_AD0_35 + (d if ch == 3 else -d)
             return CAR_AD0.get(ch)
         m.adcs[0].value_fn = ad0
         def ad1(ch, now):
-            if ch in CAR_AD1: return CAR_AD1[ch][m.mtu.tioc0a()]
+            if ch in CAR_AD1:
+                if plant is not None: return plant.resolver_pair(now)[ch - 4][m.mtu.tioc0a()]
+                return CAR_AD1[ch][m.mtu.tioc0a()]
             if ch == 17 and relay_on(m): return RELAY_ON_AD1_17
             if ch == 16: return link.raw(now)
             return CAR_AD1_STATIC.get(ch)

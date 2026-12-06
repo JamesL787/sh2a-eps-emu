@@ -18,7 +18,7 @@ text in flash or RAM. No firmware or dumps ship here: bring your own.
     export SH2A_IMAGE=/path/to/eps_flash.bin        # 0x60000 flash image (G0H7W21A)
     export SH2A_SRAM_DUMP=/path/to/eps_sram.bin     # 64 KiB car RAM dump (config mirror for mz_drive)
     export MAZDA_DBC=/path/to/opendbc/dbc/mazda_2017.dbc
-    HW=1 HANDS=256 T_REQ=6.5 python3 mazda/mz_drive.py 10 300 80   # unmasked: LKAS state 6 at 6.01 s, EFF ~348
+    HW=1 PLANT=1 T_REQ=6.5 python3 mazda/mz_drive.py 10 300 80     # unmasked, steering plant: LKAS active, wheel moves
 
 `mz_canfifo.py` adds FIFO-mode CAN to the base CAN model. Run from the repo root:
 
@@ -156,8 +156,9 @@ Note: the car SRAM dump was taken **faulted** (state 7, 5C12 = 1, relay off), so
 
 What `mz_hw.install` models (all harness-side, `emu/` and `periph.py` untouched):
 - **Static ADC**: car AD0/AD1 values, with AD1 ch4/ch5 indexed by TIOC0A. Clarity defaults tripped the phase-sum window (0x1c03c).
-- **Main relay** = PG11 (FUN_30B20, A85D b6). When on: AD1 ch17 (relay output) = 0xCF60, AD0 ch3/ch5 (H-bridge
-  terminals) = 0x7E60 each (V3 + V5 = V17 +- 114, each in [77, 0x500-77]), SPI partner RX b10/b11 = its own terminal
+- **Main relay** = PG11 (FUN_30B20, A85D b6). When on: AD1 ch17 (relay output) = 0xCF60, AD0 ch3/ch5 (torque
+  sensor main/sub, powered from the rail) = 0x7E60 each at zero torque (V3 + V5 = V17 +- 114, each in [77, 0x500-77]),
+  SPI partner RX b10/b11 = its own torque-sensor
   reading (cross-check 0x5C1AC).
 - **DC link** AD1 ch16 -> A5EE (1/256 V, inference). Precharge via PC9 (tau 150 ms to 12.6 V), discharge via PG12
   (tau 20 ms), slow leak otherwise. The manager FUN_34B0C sequence:
@@ -180,15 +181,49 @@ What `mz_hw.install` models (all harness-side, `emu/` and `periph.py` untouched)
   - 0x242 CAM_LANETRACK: counter + checksum (else 0x1ca64/78 -> state 7).
   - **0x40A must be absent**: 50 receptions -> 0x1c758 -> flags61 b2.
 
-### Hands-off exit (stock behaviour, `HANDS=`)
+### Hands-off exit (stock behaviour)
 Unmasked state 6 drops to **3 at 8.15 s (TRACK 1, BLOCK 2)**, about 2.1 s after engage, and EFF ramps down:
 - FUN_4B288 branch 0x4B37C fires on **0xFFF85C14 == 1**.
 - 5C14 is written at 0x4AB7E by FUN_4A79C, a hands-off detector with three counters (0..2500, trip 2000, cal 0x56400..):
   - Inputs: speed >= 100 (GBR+0x60), plus the history of 0xFFF8500A = filter(0xFFF84284).
-  - 0xFFF84284 is a motor-voltage residual built at 0x29180 from the 5-sample ring of AD0 ch3/ch5 (0x28E76 ->
-    0xFFF8A7FA..), less a commanded term.
-  - So it senses hands through back-EMF, not a torque sensor. 0xFFF8500E (rate modifier) = -CAM_LANETRACK
+  - 0xFFF84284 is the driver-torque word, built at 0x29180 from the 5-sample ring of AD0 ch3/ch5 (0x28E76 ->
+    0xFFF8A7FA..), the torque sensor.
+  - So it is an ordinary torque-based hands-off timer. 0xFFF8500E (rate modifier) = -CAM_LANETRACK
     LANE_CURVE (0x23046, +-1339); a zero byte 3 saturates it at -1339 (neutral b3 ~0x80; untested).
 - Static equal ch3/ch5 means "no hands". `HANDS=256` adds a +-256-count antisymmetric 2 Hz wobble to ch3/ch5, which
   keeps state 6 to 10 s with EFF ~348 and no faults.
-- This is a stand-in, not a motor plant. A real plant would drive ch3/ch5 from MTU duty + back-EMF.
+- `HANDS=` was a stand-in; `PLANT=1` (below) replaces it. Correction 12-05: ch3/ch5 were first read as H-bridge
+  terminal voltages and the detector as back-EMF based; perturbation shows they are the torque sensor.
+
+## Motor plant (12-05, `mz_plant.py`, `PLANT=1`)
+
+Signals, found by perturbation (RAM snapshot diffs, deterministic runs) rather than by assumption:
+- **Torque sensor** = AD0 ch3/ch5 (above). Not AD1 ch24/ch31: those are thermistors (A620/A622 = table lookup at
+  0x304A8, clamp -3200..12800); ch28 -> A5F2, AD0 ch4 = battery (A5F4).
+- **Motor resolver** = AD1 ch4/ch5 (excited by TIOC0A). A sin/cos sweep gives a clean wrapping angle 0xFFF8A590 =
+  0x8000 - theta_r*65536/360, constant magnitude 0xFFF8A58A = 2340, no faults at any angle. Car dump: theta_r = 39.2 deg.
+- **Motor command** = 0xFFF850DA (s16), the only word that changes with both LKAS (REQ 300 -> -358, then the gain ramp
+  to the -485 clamp) and driver torque (assist +17 for +156 at 80 kph).
+- **0x241 STEER_ANGLE_RATE** comes from the resolver (unchanged with 0x082 frozen, doubles with resolver gearing).
+- SCI1 is a RAM monitor (TX = RAM bytes at 0xFFF83000 + addresses from the RX bytes), not a sensor; the SBI0 partner
+  is the Q&A watchdog.
+
+Model (torque level, no inverter electrics; units 1/256 Nm at the column for fw torque and command, ASSUMED):
+hand wheel J_h, torsion bar k_tb (115 Nm/rad), column + reflected motor J_p, aligning k0 + k2 v^2, viscous and
+Coulomb friction (implicit). Input = 0xFFF850DA, sampled per advance. Outputs: ch3/ch5 = rail +- torsion-bar torque,
+AD1 ch4/ch5 = resolver at theta_r = 39.2 + RES_SIGN * G * column angle, 0x082 STEER_ANGLE = -hand angle every 10 ms.
+G = 120 and RES_SIGN = -1 are CALIBRATED: 0x241 then equals the hand-wheel rate in opendbc units and sign (it read
+1/7.5 of it, inverted, at G = 16). Every parameter can be overridden with `PLANT_<NAME>` (see the module docstring).
+Driver: `DRIVER=hold` (hand impedance holding 0 + 0.08 Nm tremor) or `DRIVER=off`.
+
+Results, unmasked, 80 kph, REQ from 6.5 s:
+| scenario | result |
+|---|---|
+| hold, REQ 300 | state 6 at 6.01 s; wheel to 5.7 deg left, driver resists 0.84 Nm, command -446 (LKAS -485 + assist +37); no faults |
+| off, REQ 300 | wheel to 11 deg; stock hands-off exit at 9.01 s (BLOCK 2), EFF ramps down, wheel returns |
+| hold, REQ 0 | state 6 held to 20 s (tremor keeps the hands-off detector quiet) |
+| 0x241 rate vs plant | equal within ~0.5 deg/s, same sign |
+
+Limits: mechanical and driver parameters are placeholders (no car log fitted); phase currents (AD0 ch0-2) stay at the
+standstill values, so the firmware's current loop never sees current; gear ratio vs resolver pole pairs is only known as
+their product. A car route with STEER/STEER_RATE/STEER_TORQUE logged would let `plant_fit`-style fitting replace them.
