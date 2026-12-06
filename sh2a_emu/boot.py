@@ -140,6 +140,8 @@ class Boot:
                     self.reason = f"core stop while stepping over {pc:#x}: {c.status_name} {c.msg}"; break
                 continue
             if name == "sleep":
+                if getattr(m.fcu, "fentry", 0) & 1:      # FLASH: §24.9.2 (7) no SLEEP while the ROM is in P/E mode
+                    self.reason = f"STRICT: FLASH: SLEEP at {c.s.pc - 2:#x} while FENTRY0=1 (§24.9.2 (7))"; break
                 slcr0 = m._reg_read(0xFF46E840) if 0xFF46E840 in m.regdb else 0
                 if slcr0 & 0x8000:
                     self.reason = (f"SLEEP at {c.s.pc - 2:#x} with SLCR0.SSBY=1 -> standby/power-down mode (§5.5.1.2-4) "
@@ -193,6 +195,8 @@ class Boot:
                     self.reason = f"core stop while stepping over {pc:#x}: {c.status_name} {c.msg}"; break
                 continue
             if name == "sleep":
+                if getattr(m.fcu, "fentry", 0) & 1:      # FLASH: §24.9.2 (7) no SLEEP while the ROM is in P/E mode
+                    self.reason = f"STRICT: FLASH: SLEEP at {c.s.pc - 2:#x} while FENTRY0=1 (§24.9.2 (7))"; break
                 slcr0 = m._reg_read(0xFF46E840) if 0xFF46E840 in m.regdb else 0
                 if slcr0 & 0x8000:
                     self.reason = (f"SLEEP at {c.s.pc - 2:#x} with SLCR0.SSBY=1 -> standby/power-down mode (§5.5.1.2-4) "

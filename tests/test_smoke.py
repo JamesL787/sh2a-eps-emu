@@ -431,6 +431,56 @@ def test_mazda_plant_frames_and_column():
     assert plant.ad0(5, now) + plant.ad0(3, now) == 0x10000 and len(plant.trace) > 100
 
 
+def test_cpu_set_block_stops_fetch_and_data_access():
+    code = bytes.fromhex("E005" "7003" "0009") + b"\0" * 58
+    c = sh2a.CPU(flat=False, exceptions=False)
+    c.add_region(0, code, readonly=True)
+    c.add_region(0xFFF80000, b"", size=0x1000)
+    c.s.pc = 0; c.s.r[15] = 0xFFF80800
+    c.set_block(0, 0x40, "test block")
+    c.step()
+    assert c.status_name == "blocked", c.status_name
+    c.set_block(0, 0)                                                 # disarm: the same code runs
+    c2 = sh2a.CPU(flat=False, exceptions=False)
+    c2.add_region(0, code, readonly=True); c2.add_region(0xFFF80000, b"", size=0x1000)
+    c2.s.pc = 0; c2.s.r[15] = 0xFFF80800
+    c2.set_block(0, 0x40, "x"); c2.set_block(0, 0)
+    c2.step(); c2.step()
+    assert c2.s.r[0] == 8
+
+
+def test_rom_flash_model_erase_program_rules():
+    import flash_model as fm
+    img = bytes(range(256)) * (fm.ROM_SIZE // 256)
+    r = fm.RomFlash(img, allow_boot_block=False)
+    assert r.block_of(0x9000) == (0x8000, 0x2000) and r.block_of(0x5FFFF) == (0x50000, 0x10000)
+    assert r.block_of(0x60000) is None                                # 384 KB part: no EB13/EB14
+    try:
+        r.begin("program", 0x8000); raise AssertionError("program of initial content accepted")
+    except fm.FlashModelError:
+        pass
+    r = fm.RomFlash(img)
+    r.begin("erase", 0x8100); r.finish_erase(0x8100)
+    assert r.data[0x8000:0xA000] == b"\xff" * 0x2000 and r.data[0xA000] == 0
+    r.begin("program", 0x8000); r.finish_program(0x8000, b"\x5a" * 256)
+    assert r.data[0x8000:0x8100] == b"\x5a" * 256
+    try:
+        r.begin("program", 0x8000); raise AssertionError("second program of a page accepted")
+    except fm.FlashModelError:
+        pass
+    r = fm.RomFlash(img)
+    r.begin("erase", 0xA000)                                          # interrupted: never finished
+    assert r.indeterminate_ranges() == [(0xA000, 0xC000)]
+    try:
+        r.resolve_indeterminate("strict"); raise AssertionError("indeterminate flash accepted")
+    except fm.FlashModelError:
+        pass
+    r.resolve_indeterminate("erased")
+    assert r.data[0xA000:0xC000] == b"\xff" * 0x2000
+    r.begin("erase", 0x2000); r.finish_erase(0x2000)
+    assert r.boot_block_touched
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)

@@ -849,10 +849,12 @@ class FCU(Device):
     FASTAT (§25.3.2): CMDLK b4 = OR of the error bits; EEPAE b3 etc. are write-0-to-clear.
     EEPROM area reads: read mode -> data MAT; P/E status-read mode -> FSTATR0 value (§25.6.2 (3));
     P/E normal mode -> EEPROM access error (EEPAE, ILGLERR, command lock).
-    ROM P/E (FENTRY0=1) commands are not modeled (strict)."""
+    FLASH (2026-12-05): ROM P/E mode (FENTRY0=1, §24.6) is modeled only when a flash_model.RomFlash is attached
+    (attach_rom); without one FENTRY0=1 stays a strict stop as before. See _rom_* below and FLASH_EMU.md."""
     name = "fcu"
     FSTATR0, FSTATR1, FENTRYR, FASTAT = 0xFFFFA900, 0xFFFFA901, 0xFFFFA902, 0xFFFFA810
     EEPBCCNT, EEPBCSTAT, EEPMAT, FRESETR, FCMDR = 0xFFFFA91A, 0xFFFFA91E, 0xFFFFAB00, 0xFFFFA906, 0xFFFFA90A
+    FPROTR, PBAN, FCURAME, FMODR, FPESTAT = 0xFFFFA904, 0xFFFFA938, 0xFFFFA854, 0xFFFFA802, 0xFFFFA91C
     def __init__(self, m):
         super().__init__(m)
         self.fentry = 0; self.err = 0; self.fastat_err = 0
@@ -864,10 +866,25 @@ class FCU(Device):
             assert len(EEPROM_IMAGE) == 0x8000
             self.eep = bytearray(EEPROM_IMAGE); self.written = bytearray(1 if b != 0xFF else 0 for b in EEPROM_IMAGE)
         self.cmd_log = []; self.erased_reads = collections.Counter()
+        self.cmd_t = []                  # FLASH: m.now() of each cmd_log entry (parallel list)
+        # FLASH: ROM P/E state (§24.3.8-24.3.15, §24.6). Volatile across an MCU reset (a new Machine), FRESET resets the
+        # registers marked *1 in Table 24.3 but not the arrays or the FCU RAM.
+        self.rom = None                  # flash_model.RomFlash or None
+        self.fprotcn = 0; self.notified = None; self.fcrme = 0; self.freset = 0; self.freset_t = None
+        self.rom_mode = "normal"; self.rom_op = None; self.fpestat = 0
+        self.fw_ram = {}                 # FCU RAM bytes written by the CPU: offset -> value
+        self.fw_ram_ok = 0               # of those, bytes equal to the firmware-area byte at the same offset
+        self.notes = []                  # (t_s, text) FLASH diagnostics (warnings that are not errors)
+    def attach_rom(self, rom):
+        """FLASH: enable the ROM P/E model with a flash_model.RomFlash (its data is mirrored into the CPU ROM region)."""
+        self.rom = rom
+        rom.clock = lambda: self.m.now() / F_SYS
     def _t(self, sec): return self.m.now() + max(1, int(sec * F_SYS))
     def _fstatr0(self):
         return (0x80 if self.busy_until is None else 0) | self.err
     def claims_mem(self, a):
+        if self.rom is not None and (FCU_FW_AREA[0] <= a < FCU_FW_AREA[1] or FCU_RAM_AREA[0] <= a < FCU_RAM_AREA[1]):
+            return True
         return EEP_BASE <= a < EEP_END or 0x80800000 <= a < 0x80880000
     def read(self, a, n):
         self.advance(self.m.now())
@@ -880,10 +897,17 @@ class FCU(Device):
         if a == self.EEPBCCNT: return self.bccnt
         if a == self.EEPMAT: return self.eepsel
         if a == self.FCMDR: return self.fcmdr
+        if self.rom is not None:
+            if a == self.FPROTR: return self.fprotcn
+            if a == self.FPESTAT: return self.fpestat
+            if a == self.FCURAME: return self.fcrme
         return self.other.get(a, reset_value(self.m.regdb[a][1]))
     def write(self, a, n, v):
         self.advance(self.m.now())
         if a == self.FENTRYR:
+            if self.rom is not None and (self.fentry & 1 or self.rom_op is not None or
+                                         (n == 2 and (v >> 8) == 0xAA and v & 1)):
+                return self._rom_fentryr(n, v)
             if n == 2 and (v >> 8) == 0xAA and self.busy_until is None:
                 new = v & 0x81
                 if new and self.fentry: new = 0          # written while not H'0000 -> becomes 0 (§24.3.8)
@@ -891,7 +915,7 @@ class FCU(Device):
             else:
                 self.fentry = 0
             self.mode = "normal" if self.fentry else "read"
-            if self.fentry & 1: raise StrictStop("FENTRY0=1 (ROM P/E mode) not modeled")
+            if self.fentry & 1: raise StrictStop("FENTRY0=1 (ROM P/E mode) not modeled (no RomFlash attached)")
             return
         if a == self.FASTAT:
             self.fastat_err &= ~((~v) & 0x8F); return               # R/(W)*: write 0 after reading 1 clears
@@ -900,13 +924,30 @@ class FCU(Device):
             if n == 2 and (v >> 8) == 0xB3: self.eepsel = v & 1
             return
         if a == self.FRESETR:
+            if self.rom is not None: return self._rom_freset(n, v)
             if n == 2 and (v >> 8) == 0xCC and (v & 1): self.__init__(self.m)   # FRKEY H'CC per §24.3.10 figure
             return
+        if self.rom is not None:
+            if a == self.FPROTR:                          # §24.3.9: H'55 key, word access, only while FENTRYR != 0
+                self.fprotcn = 1 if (n == 2 and (v >> 8) == 0x55 and v & 1 and self.fentry) else 0
+                return
+            if a == self.FCURAME:                         # §24.3.5: H'C4 key, word access; key not retained
+                if n == 2 and (v >> 8) == 0xC4: self.fcrme = v & 1
+                return
+            if a == self.PBAN:
+                if self.busy_until is not None: self._rom_fail("PBAN written while FRDY=0 (§24.3.15: do not change during P/E)", 0x40)
+                self.other[a] = v & 0xFF; return
         self.other[a] = v
     # ---- EEPROM / FCU command area
     def mem_read(self, a, n):
         self.advance(self.m.now())
+        if self.rom is not None and not (EEP_BASE <= a < EEP_END):
+            return self._rom_mem_read(a, n)
         if not (EEP_BASE <= a < EEP_END): raise StrictStop(f"read of ROM P/E area {a:#x}")
+        if self.rom is not None and self.fentry & 1:
+            raise StrictStop(f"EEPROM read {a:#x} in ROM P/E mode (§25.6.2 (1): the EEPROM cannot be read)")
+        if self.rom is not None and self.freset:
+            raise StrictStop(f"EEPROM read {a:#x} while FRESETR.FRESET=1 (§24.3.10)")
         if self.fentry & 0x80:
             if self.mode == "status": return self._fstatr0() if n == 1 else (self._fstatr0() << 8)
             self.fastat_err |= 0x08; self.err |= 0x40              # EEPAE + ILGLERR -> command lock (§25.3.2)
@@ -922,12 +963,17 @@ class FCU(Device):
         return int.from_bytes(self.eep[o:o + n], "big")
     def mem_write(self, a, n, v):
         self.advance(self.m.now())
+        if self.rom is not None and not (EEP_BASE <= a < EEP_END):
+            return self._rom_mem_write(a, n, v)
         if not (EEP_BASE <= a < EEP_END): raise StrictStop(f"write {v:#x} to ROM P/E area {a:#x} (ROM programming)")
+        if self.rom is not None and self.freset:
+            raise StrictStop(f"EEPROM command write {a:#x} while FRESETR.FRESET=1 (§24.3.10)")
         if not (self.fentry & 0x80):
             self.fastat_err |= 0x08; self.err |= 0x40
             raise StrictStop(f"EEPROM write {a:#x} with FENTRYD=0 (access error)")
         if self.busy_until is not None: raise StrictStop(f"FCU command write {v:#x} while FRDY=0")
         self.seq.append((a, n, v)); self.cmd_log.append((self.m.cpu.s.steps, self.m.cpu.s.pc, a, n, v))
+        self.cmd_t.append(self.m.now())
         s = self.seq; c0 = s[0][2] & 0xFF if s[0][1] == 1 else None
         def done(mode="status"): self.seq = []; self.mode = mode
         if c0 == 0xFF: self.fcmdr = (0xFF << 8) | (self.fcmdr >> 8); done("normal"); return
@@ -939,6 +985,7 @@ class FCU(Device):
             ok = s[1][2] == 0x03 and all(x[2] == 0x0F0F and x[1] == 2 for x in s[2:5]) and s[5][2] == 0xD0
             if not ok: raise StrictStop(f"malformed peripheral clock notification sequence {s}")
             self.fcmdr = 0xE900 | (self.fcmdr >> 8)
+            if self.rom is not None: self._record_notify()
             self.busy_until = self._t(1e-6); done(); return
         if c0 == 0x71:                                   # blank check (FRDMD=1): 71, BA <- D0 (Table 25.9)
             if len(s) < 2: return
@@ -983,7 +1030,279 @@ class FCU(Device):
     def advance(self, now):
         if self.busy_until is not None and now >= self.busy_until:
             self.busy_until = None
+            if self.on_done is not None:
+                f = self.on_done; self.on_done = None; f()
     def next_event(self): return None              # completion only changes FRDY (polled); no interrupt modeled
+
+    # ================================================================ FLASH: ROM P/E mode (§24.6), RomFlash attached
+    def f_pba(self): return F_SYS / self.m.clock.pba_div
+    def _note(self, s): self.notes.append((round(self.m.now() / F_SYS, 6), s))
+    def _rom_fail(self, msg, ilgl=0x40, fastat=0, fpestat=None):
+        """An error the FCU latches (§24.8.2). Strict RomFlash: raise; otherwise set the bits (command-locked state)."""
+        pc = self.m.cpu.s.pc
+        try:
+            self.rom.fail(f"{msg} (pc={pc:#x})")
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        self.err |= ilgl; self.fastat_err |= fastat
+        if fpestat is not None: self.fpestat = fpestat
+        self.seq = []; self.rom_mode = "status"
+    def _block_rom(self, why):
+        self.m.cpu.set_block(0, 0x80000, why)
+    def _unblock_rom(self):
+        self.m.cpu.set_block(0, 0)
+    def fw_loaded(self):
+        """FCU firmware present in FCU RAM (§24.6.3 (1)): a full DMAC copy (C or Python DMAC) or a CPU copy of all
+        H'2000 bytes since this MCU reset. FCU RAM is not cleared by FRESET."""
+        n = getattr(self.m.dmac, "fcu_fw_copied", None)
+        if n is None: n = _L.pm_stat(self.m._p, 13, 0)
+        return n >= FCU_FW_AREA[1] - FCU_FW_AREA[0] or self.fw_ram_ok >= FCU_FW_AREA[1] - FCU_FW_AREA[0]
+    @staticmethod
+    def _fw_byte(o):
+        """PLACEHOLDER content of the FCU firmware area (not in any dump): a fixed pseudo-random byte per offset, so a
+        CPU copy to FCU RAM can be checked byte for byte."""
+        x = (o * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF
+        return (x >> 13) & 0xFF
+    def _record_notify(self):
+        """Peripheral clock A notification accepted (EEPROM or ROM P/E mode): remember what the FCU was told."""
+        pban = self.other.get(self.PBAN, 0) & 0xFF
+        self.notified = (pban, self.f_pba())
+        if abs(pban * 1e6 - self.f_pba()) > 0.5e6:
+            self._note(f"clock notification PBAN={pban} MHz but f(PBA)={self.f_pba() / 1e6:g} MHz")
+    def _rom_fentryr(self, n, v):
+        """§24.3.8 FENTRYR with the ROM model active."""
+        if self.busy_until is not None:
+            raise StrictStop(f"FLASH: FENTRYR write {v:#06x} while FRDY=0 (write not enabled, §24.3.8); P/E in progress")
+        if self.freset:
+            raise StrictStop(f"FLASH: FENTRYR write {v:#06x} while FRESETR.FRESET=1 (§24.3.10)")
+        if n != 2 or (v >> 8) != 0xAA:
+            raise StrictStop(f"FLASH: FENTRYR {'byte' if n != 2 else 'key'} write {v:#x}: register initialised to H'0000 "
+                             "(§24.3.8); not a deliberate exit, refused")
+        new = v & 0x81
+        if new == 0x81:
+            return self._rom_fail("FENTRYR = H'0081 (FENTRYR setting error, Table 24.15)")
+        if self.fentry and new:
+            raise StrictStop(f"FLASH: FENTRYR = {v:#06x} while FENTRYR = {self.fentry:#06x}: becomes H'0000 (§24.3.8); "
+                             "write H'AA00 first")
+        if new & 1:
+            if not self.fw_loaded():
+                raise StrictStop("FLASH: entering ROM P/E mode without the FCU firmware in FCU RAM (§24.6.3 (1))")
+            self.fentry = 1; self.mode = "read"; self.rom_mode = "normal"; self.seq = []
+            self._block_rom("ROM access while FENTRY0=1 (ROM P/E mode, Table 24.16 ROM access error)")
+            self.rom.event("enter_pe", "FENTRYR=H'AA01")
+            return
+        if new & 0x80:                                     # EEPROM P/E from read mode, ROM model attached
+            self.fentry = 0x80; self.mode = "normal"; return
+        # exit to read mode (§24.6.3 (3) Figure 24.16: only with no error latched)
+        if self.fentry & 1 and (self.err or self.fastat_err):
+            raise StrictStop(f"FLASH: leaving ROM P/E mode with error bits latched (FSTATR0={self._fstatr0():#04x}, "
+                             f"FASTAT={self.fastat_err:#04x}); Figure 24.16 requires a status clear first")
+        was = self.fentry
+        self.fentry = 0; self.mode = "read"; self.fprotcn = 0; self.seq = []
+        if was & 1:
+            self._unblock_rom(); self.rom.event("exit_pe", "FENTRYR=H'AA00")
+    def _rom_freset(self, n, v):
+        """§24.3.10 FRESETR with the ROM model active: FRESET=1 aborts P/E and initialises the *1 registers of Table 24.3
+        (FSTATR0/1, FENTRYR, FPROTR, FCMDR, FRAMECCR, FCPSR, FPESTAT, PBAN). Arrays and FCU RAM are kept."""
+        if n != 2 or (v >> 8) != 0xCC: return
+        if v & 1:
+            if self.freset: return
+            if self.busy_until is not None:
+                if self.rom_op is None:
+                    raise StrictStop("FLASH: FRESET while an EEPROM (data flash) command is in progress: the data-flash "
+                                     "target becomes indeterminate, which this model does not represent")
+                self.rom.abort(f"FRESET during {self.rom_op}: target left indeterminate")
+                self._note(f"FRESET aborted {self.rom_op}")
+            self.busy_until = None; self.on_done = None; self.rom_op = None
+            self.err = 0; self.fpestat = 0; self.fcmdr = 0xFFFF; self.fprotcn = 0; self.notified = None
+            self.other[self.PBAN] = 0; self.seq = []; self.rom_mode = "normal"
+            self.fentry = 0; self.mode = "read"
+            self.freset = 1; self.freset_t = self.m.now()
+            self._block_rom("ROM read while FRESETR.FRESET=1 (§24.3.10: do not read the ROM/EEPROM)")
+        else:
+            if not self.freset: return
+            held = (self.m.now() - self.freset_t) / F_SYS
+            self.freset = 0; self._unblock_rom()
+            self.rom.event("freset", f"held {held * 1e6:.1f} us")
+    def _rom_check_addr(self, a, what):
+        if not (0x80800000 <= a < 0x80800000 + 0x60000):
+            raise StrictStop(f"FLASH: {what} at {a:#x}: outside H'80800000-H'8085FFFF, the 384 KB user MAT "
+                             "of the R5F72A07 (512 KB parts are not modeled)")
+    def _rom_mem_read(self, a, n):
+        if FCU_FW_AREA[0] <= a < FCU_FW_AREA[1]:
+            o = a - FCU_FW_AREA[0]
+            return int.from_bytes(bytes(self._fw_byte(o + k) for k in range(n)), "big")
+        if FCU_RAM_AREA[0] <= a < FCU_RAM_AREA[1]:
+            if not self.fcrme: raise StrictStop(f"FLASH: FCU RAM read {a:#x} with FCURAME.FCRME=0 (§24.3.5)")
+            o = a - FCU_RAM_AREA[0]
+            if any(o + k not in self.fw_ram for k in range(n)):
+                raise StrictStop(f"FLASH: FCU RAM read {a:#x} of a byte never written (contents undefined)")
+            return int.from_bytes(bytes(self.fw_ram[o + k] for k in range(n)), "big")
+        self._rom_check_addr(a, "read")
+        if not (self.fentry & 1):
+            self._rom_fail(f"read of ROM P/E address {a:#x} with FENTRY0=0 (ROM access error, Table 24.16)", 0x40, 0x80)
+            return 0
+        if self.rom_mode == "status":
+            return self._fstatr0() if n == 1 else (self._fstatr0() << 8)
+        if self.rom_mode == "lockbit":
+            raise StrictStop(f"FLASH: lock bit read at {a:#x} (ROM lock bit read mode): this unit's lock bits are unknown")
+        self._rom_fail(f"read of ROM P/E address {a:#x} in ROM P/E normal mode (ROM access error, Table 24.16)", 0x40, 0x80)
+        return 0
+    def _rom_mem_write(self, a, n, v):
+        if FCU_RAM_AREA[0] <= a < FCU_RAM_AREA[1]:
+            if not self.fcrme: raise StrictStop(f"FLASH: FCU RAM write {a:#x} with FCURAME.FCRME=0 (§24.3.5)")
+            if self.fentry: raise StrictStop(f"FLASH: FCU RAM write {a:#x} with FENTRYR != 0 (§24.3.5: stop the FCU first)")
+            o = a - FCU_RAM_AREA[0]
+            for k in range(n):
+                b = (v >> (8 * (n - 1 - k))) & 0xFF
+                old_ok = self.fw_ram.get(o + k) == self._fw_byte(o + k)
+                self.fw_ram[o + k] = b
+                self.fw_ram_ok += (b == self._fw_byte(o + k)) - old_ok
+            return
+        if FCU_FW_AREA[0] <= a < FCU_FW_AREA[1]:
+            raise StrictStop(f"FLASH: write to the FCU firmware area {a:#x}")
+        self._rom_check_addr(a, f"FCU command write {v:#x}")
+        if not (self.fentry & 1):
+            return self._rom_fail(f"FCU command write {v:#x} to {a:#x} with FENTRY0=0 (ROM access error, Table 24.16)", 0x40, 0x80)
+        if self.freset:
+            raise StrictStop(f"FLASH: FCU command write while FRESETR.FRESET=1 (§24.3.10)")
+        if self.busy_until is not None:
+            return self._rom_fail(f"FCU command write {v:#x} while FRDY=0 ({self.rom_op} in progress): only P/E suspend "
+                                  "is accepted (Table 24.14); ILGLERR, the operation continues")
+        self.cmd_log.append((self.m.cpu.s.steps, self.m.cpu.s.pc, a, n, v)); self.cmd_t.append(self.m.now())
+        if (self.err or self.fastat_err) and not self.seq:
+            if n == 1 and (v & 0xFF) == 0x50:
+                if self.fastat_err == 0: self.err = 0              # §24.6.3 (10): ILGLERR stays while FASTAT bits set
+                else: self.err &= 0x40
+                self.fcmdr = (0x50 << 8) | (self.fcmdr >> 8); self.rom_mode = "status"
+                self.rom.event("status_clear", f"FSTATR0 now {self._fstatr0():#04x}")
+                return
+            return self._rom_fail(f"command {v:#x} in command-locked state (Table 24.15)")
+        self.seq.append((a, n, v))
+        s = self.seq
+        if s[0][1] != 1:
+            return self._rom_fail(f"first command cycle written as a {s[0][1]}-byte access ({v:#x}): Table 24.13 needs "
+                                  "a byte write (not modeled otherwise)")
+        c0 = s[0][2] & 0xFF
+        def accept(cmdr, mode="status"):
+            self.fcmdr = ((cmdr & 0xFF) << 8) | (self.fcmdr >> 8); self.seq = []; self.rom_mode = mode
+        if c0 == 0xFF: return accept(0xFF, "normal")
+        if c0 == 0x70: return accept(0x70, "status")
+        if c0 == 0x71:
+            if self.other.get(self.FMODR, 0) & 0x10:
+                raise StrictStop("FLASH: lock bit read 2 command: this unit's lock bits are unknown")
+            return accept(0x71, "lockbit")
+        if c0 in (0xB0, 0xD0):
+            raise StrictStop(f"FLASH: P/E {'suspend' if c0 == 0xB0 else 'resume'} command not modeled")
+        if c0 == 0x77:
+            raise StrictStop("FLASH: lock bit program command refused (writes this unit's lock bits; not modeled)")
+        if c0 == 0x50:                                             # status clear with no error latched
+            self.err = 0; return accept(0x50, "status")
+        if c0 == 0xE9: return self._rom_notify(s)
+        if c0 == 0xE8: return self._rom_program(s)
+        if c0 == 0x20: return self._rom_erase(s)
+        self.seq = []
+        return self._rom_fail(f"undefined FCU command code {c0:#04x} (illegal command error, Table 24.15)")
+    def _rom_ready_for_pe(self, what):
+        if not self.fw_loaded():
+            raise StrictStop(f"FLASH: {what} without the FCU firmware in FCU RAM (§24.6.3 (1))")
+        if self.notified is None:
+            raise StrictStop(f"FLASH: {what} without a peripheral clock A notification since the last FCU/MCU reset "
+                             "(§24.6.3 (5))")
+        pban, f_then = self.notified
+        f_now = self.f_pba()
+        if abs(pban * 1e6 - f_now) > 0.5e6 or f_then != f_now:
+            raise StrictStop(f"FLASH: {what} with the FCU notified of PBAN={pban} MHz but f(PBA)={f_now / 1e6:g} MHz "
+                             f"(notified at f(PBA)={f_then / 1e6:g} MHz). §24.3.15: a wrong value may corrupt the ROM")
+        if not (8e6 <= f_now <= 40e6):
+            raise StrictStop(f"FLASH: {what} with f(PBA)={f_now / 1e6:g} MHz outside 8-40 MHz (Table 30.25, SH72A0)")
+    def _rom_notify(self, s):
+        if len(s) < 6:
+            if len(s) == 2 and not (s[1][1] == 1 and s[1][2] & 0xFF == 0x03):
+                return self._rom_fail(f"clock notification second cycle {s[1]} != byte H'03")
+            if 3 <= len(s) <= 5 and not (s[-1][1] == 2 and s[-1][2] == 0x0F0F):
+                return self._rom_fail(f"clock notification cycle {len(s)} {s[-1]} != word H'0F0F")
+            return
+        if not (s[5][1] == 1 and s[5][2] & 0xFF == 0xD0):
+            return self._rom_fail(f"clock notification last cycle {s[5]} != byte H'D0")
+        pban = self.other.get(self.PBAN, 0) & 0xFF
+        f = self.f_pba()
+        if not (8 <= pban <= 40):
+            raise StrictStop(f"FLASH: clock notification with PBAN={pban}: SH72A0 allows 8-40 MHz (§24.6.3 (5), Table 30.25)")
+        if abs(pban * 1e6 - f) > 0.5e6:
+            raise StrictStop(f"FLASH: clock notification PBAN={pban} MHz but f(PBA)={f / 1e6:g} MHz (§24.3.15: the value "
+                             "must be the actual peripheral clock A frequency; a wrong value may corrupt ROM data)")
+        self.fcmdr = 0xE900 | (self.fcmdr >> 8); self.seq = []; self.rom_mode = "status"
+        self.rom_op = "clock notification"
+        d = self.rom.duration("notify", f_pba=f)
+        def done():
+            self.notified = (pban, f); self.rom_op = None
+            self.rom.event("notify_done", f"PBAN={pban}")
+        self.busy_until = self._t(d); self.on_done = done
+    def _rom_program(self, s):
+        if len(s) < 2: return
+        if len(s) == 2:
+            if not (s[1][1] == 1 and s[1][2] & 0xFF == 0x80):
+                return self._rom_fail(f"program second cycle {s[1]} != byte H'80 (Table 24.15)")
+            return
+        k = len(s) - 3                                             # data word index 0..127, or 128 = final cycle
+        wa = s[2][0]
+        if k == 0 and (wa & 0xFF):
+            raise StrictStop(f"FLASH: program start address {wa:#x} not on a 256-byte boundary (§24.6.3 (6)) - result not modeled")
+        if k < 128:
+            a, n, v = s[-1]
+            if n != 2:
+                return self._rom_fail(f"program data cycle {k + 3} written as a {n}-byte access (word required, §24.6.3 (6))")
+            if a != wa + 2 * k:
+                raise StrictStop(f"FLASH: program data word {k} written to {a:#x}, expected {wa + 2 * k:#x} (the pattern "
+                                 "Mazda's kernel uses at 0x9A54; other address patterns are not modeled)")
+            return
+        a, n, v = s[-1]
+        if not (n == 1 and v & 0xFF == 0xD0):
+            return self._rom_fail(f"program final cycle {s[-1]} != byte H'D0 (Table 24.15)")
+        addr = wa - 0x80800000
+        data = b"".join((x[2] & 0xFFFF).to_bytes(2, "big") for x in s[2:130])
+        self.seq = []
+        self._rom_ready_for_pe(f"program of {addr:#07x}")
+        blk = self.rom.block_of(addr)[0]
+        try:
+            ok = self.rom.lock_check(blk, self.fprotcn, "program")
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        if not ok:
+            return self._rom_fail(f"program of {addr:#07x} in a lock-bit protected block", 0x10, 0, 0x01)
+        try:
+            self.rom.begin("program", addr)
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        self.fcmdr = 0xE800 | (self.fcmdr >> 8); self.rom_mode = "status"; self.rom_op = f"program {addr:#07x}"
+        def done():
+            self.rom_op = None; self.rom.finish_program(addr, data)
+        self.busy_until = self._t(self.rom.duration("program")); self.on_done = done
+    def _rom_erase(self, s):
+        if len(s) < 2: return
+        a, n, v = s[1]
+        if not (n == 1 and v & 0xFF == 0xD0):
+            return self._rom_fail(f"block erase second cycle {s[1]} != byte H'D0 (Table 24.15)")
+        self._rom_check_addr(a, "block erase")
+        addr = a - 0x80800000
+        blk, size = self.rom.block_of(addr)
+        self.seq = []
+        self._rom_ready_for_pe(f"erase of block {blk:#07x}")
+        try:
+            ok = self.rom.lock_check(blk, self.fprotcn, "erase")
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        if not ok:
+            return self._rom_fail(f"erase of lock-bit protected block {blk:#07x}", 0x20, 0, 0x11)
+        try:
+            self.rom.begin("erase", addr)
+        except Exception as e:
+            raise StrictStop(f"FLASH: {e}")
+        self.fcmdr = 0xD020; self.rom_mode = "status"; self.rom_op = f"erase {blk:#07x}"
+        def done():
+            self.rom_op = None; self.rom.finish_erase(addr)
+        self.busy_until = self._t(self.rom.duration("erase", size)); self.on_done = done
 
 
 # ------------------------------------------------------------------------------------------------ CMT (§14)

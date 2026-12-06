@@ -112,6 +112,7 @@ typedef struct pm_s {
                                        (default, unchanged); 1 = host says bridge off; 2 = host says on, gated by PD0-5 on MTU */
     int sup_on; double sup_v; i64 sup_t; double sup_ramp, sup_vmain, sup_pre, sup_tau[3];
     sci_t sci[4]; u32 sci_mask;  /* one bit per modeled SCI channel */
+    i64 fcu_fw_dma_bytes;   /* FLASH: DMAC bytes copied FCU firmware area -> FCU RAM area since pm_new */
 } pm_t;
 
 static void strict(pm_t *p, const char *fmt, ...) {
@@ -571,6 +572,7 @@ static void dmac_complete(pm_t *p, int i) {
     u32 src = c->sa, dst = c->da;
     int fcu = src >= 0x00402000u && src < 0x00404000u && dst >= 0x80FF8000u && dst < 0x80FFA000u;
     if (fcu) {
+        p->fcu_fw_dma_bytes += nbytes;          /* FLASH: FCU firmware -> FCU RAM bytes moved by the DMAC (pm_stat 9) */
         src += (sad == 1 || sad == 3) ? (u32)nbytes : 0; dst += (dad == 1 || dad == 3) ? (u32)nbytes : 0;
     } else {
         cpu_t *cp = p->c;
@@ -1700,6 +1702,7 @@ u64 pm_stat(cpu_t *c, int what, int i) {
     case 3: return p->cmt_fired[i % 6]; case 4: return p->adc[i & 1].scans; case 5: return p->adc[0].unknown[i % 48];
     case 6: return p->adc[1].unknown[i % 48]; case 7: return p->ports_unknown; case 8: return p->c_reads; case 9: return p->sbi[i & 3].tx_words;
     case 10: return p->n_loops; case 11: return p->n_resched; case 12: return p->n_access;
+    case 13: return (u64)p->fcu_fw_dma_bytes;   /* FLASH */
     }
     return 0;
 }

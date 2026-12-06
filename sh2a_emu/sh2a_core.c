@@ -31,7 +31,7 @@ typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64; typedef int64_t
 
 enum { ST_OK = 0, ST_STOP_PC = 1, ST_MAXSTEPS = 2, ST_UNMAPPED = 3, ST_ROMWRITE = 4,
        ST_ILLEGAL = 5, ST_SLOTILLEGAL = 6, ST_UNVERIFIED = 7, ST_DIVEXC = 8, ST_SLEEP = 9,
-       ST_HOSTSTOP = 10, ST_TRAP = 11, ST_ALIGN = 12, ST_CYCLES = 13, ST_IRQ = 14, ST_SLEEPIDLE = 15 };
+       ST_HOSTSTOP = 10, ST_TRAP = 11, ST_ALIGN = 12, ST_CYCLES = 13, ST_IRQ = 14, ST_SLEEPIDLE = 15, ST_BLOCKED = 16 };
 
 /* SR bits */
 #define SR_T  0x0001u
@@ -105,6 +105,11 @@ typedef struct {
        pc, opcode (32-bit ops: hi word | lo word), first data address, data-access count, first access kind/size, IMASK, cycles.
        pc = 0xFFFFFFFF marks an interrupt acceptance (vector in a1). */
     struct trec { u32 pc, op, a1; uint8_t nacc, kind, imask, cyc; } *tr; u32 tr_n, tr_cap; int tr_on; u32 tr_cur_pc, tr_cur_pc2;
+    /* FLASH (2026-12-05, default off = unchanged): CPU accesses (fetch, data read, data write) to [blk_lo, blk_hi) fault
+       with ST_BLOCKED. Set by the FCU model while FENTRY0=1 (ROM P/E mode: the ROM read space is not readable, SH72A0
+       manual R01UH0164EJ0100 Table 24.16 'ROM access error'). The 64 KiB fast-path pages of the range are unmapped
+       while armed so every access takes rd_slow/wr_slow. */
+    u32 blk_lo, blk_hi; int blk_on; char blk_why[64];
 } cpu_t;
 static int pm_access(cpu_t *c, u32 a, int n, int w, u32 v, u32 *out);
 void pm_free(cpu_t *c);
@@ -133,6 +138,7 @@ static void fault(cpu_t *c, u32 st, u32 addr, const char *why) {
 
 static u32 rd_slow(cpu_t *c, u32 a, int n) {
     if (n > 1 && (a & (n - 1))) { fault(c, ST_ALIGN, a, "misaligned read"); return 0; }
+    if (c->blk_on && a < c->blk_hi && a + (u32)n > c->blk_lo) { fault(c, ST_BLOCKED, a, c->blk_why); return 0; }
     if (a < c->rw_hi && a >= c->rw_lo && c->rw_n + 2 <= c->rw_cap && a != c->pc && a != c->pc + 2) { c->rw_log[c->rw_n++] = c->pc; c->rw_log[c->rw_n++] = a; }
     { uint8_t *pg = c->pgmem[a >> 16];
       if (pg) { const uint8_t *p = pg + (a & 0xFFFF);
@@ -163,6 +169,7 @@ static u32 rd_slow(cpu_t *c, u32 a, int n) {
 
 static void wr_slow(cpu_t *c, u32 a, int n, u32 v) {
     if (n > 1 && (a & (n - 1))) { fault(c, ST_ALIGN, a, "misaligned write"); return; }
+    if (c->blk_on && a < c->blk_hi && a + (u32)n > c->blk_lo) { fault(c, ST_BLOCKED, a, c->blk_why); return; }
     if (n < 4) v &= (1u << (8 * n)) - 1;
     if (c->wlog && c->wlog_n + 3 <= c->wlog_cap) { c->wlog[c->wlog_n++] = a; c->wlog[c->wlog_n++] = n; c->wlog[c->wlog_n++] = v; }
     if (a < c->ww_hi && a + n > c->ww_lo && c->ww_n + 4 <= c->ww_cap) { c->ww_log[c->ww_n++] = c->pc; c->ww_log[c->ww_n++] = a; c->ww_log[c->ww_n++] = n; c->ww_log[c->ww_n++] = v; }
@@ -762,6 +769,24 @@ int sh2a_add_region(cpu_t *c, u32 base, u32 size, uint8_t *mem, int readonly) {
         if (!clash) { c->pgmem[pa >> 16] = mem + (pa - base); c->pgro[pa >> 16] = readonly ? 1 : 0; }
     }
     return c->nreg++;
+}
+static void pgmem_rebuild(cpu_t *c) {
+    memset(c->pgmem, 0, sizeof c->pgmem); memset(c->pgro, 0, sizeof c->pgro);
+    for (int j = 0; j < c->nreg; j++) {
+        u32 base = c->reg[j].base, size = c->reg[j].size;
+        for (u64 pa = ((u64)base + 0xFFFF) & ~0xFFFFull; pa + 0x10000 <= (u64)base + size; pa += 0x10000) {
+            int clash = 0;
+            for (int i = 0; i < j; i++) { region_t *r = &c->reg[i]; if ((u64)r->base < pa + 0x10000 && (u64)r->base + r->size > pa) clash = 1; }
+            if (!clash) { c->pgmem[pa >> 16] = c->reg[j].mem + (pa - base); c->pgro[pa >> 16] = c->reg[j].readonly ? 1 : 0; }
+        }
+    }
+    if (c->blk_on) for (u64 pa = c->blk_lo & ~0xFFFFu; pa < c->blk_hi; pa += 0x10000) { c->pgmem[pa >> 16] = NULL; c->pgro[pa >> 16] = 0; }
+}
+/* FLASH: arm (lo < hi) or disarm (lo >= hi) the blocked range; why = fault message prefix. */
+void sh2a_set_block(cpu_t *c, u32 lo, u32 hi, const char *why) {
+    c->blk_on = lo < hi; c->blk_lo = lo; c->blk_hi = hi;
+    snprintf(c->blk_why, sizeof c->blk_why, "%s", why ? why : "blocked access");
+    pgmem_rebuild(c);
 }
 void sh2a_set_cb(cpu_t *c, periph_cb_t cb, void *user) { c->cb = cb; c->cb_user = user; }
 void sh2a_set_stops(cpu_t *c, const u32 *pcs, int n) { if (n > 64) n = 64; memcpy(c->stop_pc, pcs, n * 4); c->nstop = n; }
