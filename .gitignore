@@ -1,6 +1,7 @@
 # Never commit firmware, dumps, logs or outputs
 *.bin
 !mazda/flash/driver/flashdrv.bin
+!sh2a_emu/stub_driver.bin
 *.rwd
 *.chip
 *.hex

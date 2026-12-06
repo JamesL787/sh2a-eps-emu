@@ -524,6 +524,14 @@ def test_rom_flash_model_erase_program_rules():
     assert r.boot_block_touched
 
 
+def test_emu_stub_driver_blob():
+    import stub_driver
+    blob = stub_driver.build(); stub_driver.check(blob)
+    assert b"EMU-STUB-NOT-FOR-HARDWARE" in blob
+    with open(os.path.join(os.path.dirname(stub_driver.__file__), "stub_driver.bin"), "rb") as f:
+        assert f.read() == blob
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)
