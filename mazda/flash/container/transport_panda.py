@@ -21,6 +21,8 @@ GUARD_ENV = 'EPS_FLASH_I_HAVE_A_BENCH_UNIT'
 
 
 class PandaTransport(Transport):
+    hardware = True             # eps_uds_flash refuses test-only drivers on this transport (review L4)
+
     def __init__(self, bus, serial=None):
         if os.environ.get(GUARD_ENV) != '1':
             raise RuntimeError('%s=1 is not set: refusing to open a panda' % GUARD_ENV)

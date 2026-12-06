@@ -7,28 +7,162 @@ code, [tested] ran here or on the real boot code in the emulator, [inferred].
 
 | file | what |
 |---|---|
-| `eps_vbf.py` | container builder/parser: `app`, `driver`, `show` |
+| `eps_vbf.py` | container builder/parser: `app`, `driver`, `rewrite`, `show`; `DRIVER_ALLOW` |
 | `eps_uds_flash.py` | `Transport` interface, ISO-TP, UDS, `EpsFlasher`, `recover()`, `--dry-run` |
 | `boot_model.py` | pure-Python model of the boot's download behaviour, implements `Transport` |
 | `transport_panda.py` | panda transport; raises unless `EPS_FLASH_I_HAVE_A_BENCH_UNIT=1`; never run |
-| `test_flash.py`, `test_retry.py` | 38 pytest tests (stand-in images without inputs, your image with `SH2A_IMAGE`) |
+| `bench.py` | one command per step of `../FIRST_CONTACT.md` (`--model IMAGE` rehearsal or `--panda --bus N`) |
+| `test_flash.py`, `test_retry.py`, `test_review_fixes.py` | pytest (stand-in images without inputs, your image with `SH2A_IMAGE`) |
 
 The security-access key and the download byte cipher are not in this repository. `eps_vbf.use_image()` reads them
 from the source image's boot block with `../image_secrets.py` whenever a container is built or a flash is planned.
 
+## Review fixes
+
+An independent review of the flasher and driver (nothing critical or high) and a second review against the hardware
+manual led to the fixes below; this section is current where older text in this file disagrees. Drivers
+come from `../driver/` (v1.2, `../driver/DESIGN.md` section 12). Tests: `test_review_fixes.py` (the two sweep tests
+take most of the time).
+
+### M1: never open the Writ-less window over a startable damaged image
+
+Boot facts [read in the boot code, tested on the real boot in the emulator]:
+- 0x2102 (app valid): invalid iff data flash 0x6008 reads exactly "Writ" (or an FCU error); then
+  `*(u16)0xC000 == 0x4837` and `*(u16)0x5FFFE` in {B7C8, 4837}. No CRC.
+- 0x21F8 (FF00 "Writ" step, before the range check and before the driver runs): 0x17AC on 0x6008 blank-checks 8 bytes; blank -> program "Writ" directly (no window); not blank -> erase the whole flag block
+  0x6000-0x67FF (Writ gone, ~72 ms) then program "Writ" (0x18F4, 10 retries).
+- 0x2014 (start-up): a non-blank 0x6000 erases the flag block at every reset. After the application's
+  handover (0xAA551002 at 0x6000) 0x6008 is therefore blank: **the first FF00 of a fresh flash has no window**. A
+  window exists at the first FF00 only if 0x6008 holds something else (a cut Writ program, junk); then the content
+  is still the complete source image (pre-flight checks it), so the boot would start the unchanged application.
+- Every later FF00 of a session (Writ set) opens the window.
+
+Invariant enforced by `EpsFlasher.flash()`: **no FF00 is sent unless the validity words read invalid, or every
+written table entry holds one complete image (all source or all target)**. How:
+1. Pre-flight FF01 over all nine entries, classified S(ource)/T(arget)/E(rased)/U(nknown), and FF01 over (0xC000, 2)
+   and (0x5FFFE, 2). CRC-16 over 2 bytes is a bijection, so a 65536-entry table over `to_file_form` gives the word
+   back (`read_word`) [tested on the real boot: 4837 / B7C8].
+2. Words valid and content not coherent (only possible after an earlier interrupted run) -> before any FF00:
+   `10 02`, guard driver, whose `31 01 03 01` erases 0x50000 without any data-flash access, so "Writ" is not touched
+   whatever happens; then 0x5FFFE must read FFFF and block 0x50000 blank, M2 check of 0x40000, then `10 02` and the
+   production driver (the guard variant has no write). Without `guard_driver_vbf` the flasher refuses.
+3. Before every FF00 after the first (or after the guard path), 0x5FFFE must read FFFF.
+Why the guard erase is always safe: if it is cut, Writ is unchanged; a set Writ keeps the boot in boot; with Writ
+absent (crash-looping app case, M4) the state is no worse than before, and a partly erased marker only makes it
+invalid. The resume decision needs no knowledge of Writ.
+
+Tests [tested, model]: `test_m1_hazard_exists_in_the_model` (old order: valid words + damaged content + cut in
+the window -> damaged app starts, for four partial-erase patterns incl. "only the marker word kept"),
+`test_m1_resume_refuses_without_guard_and_succeeds_with_it`, `test_m1_double_fault_sweep` (second cut at every
+sampled step of the resume, incl. the guard erase cut with the same partial pattern and the window of each FF00;
+never valid-and-incoherent; a third run always reaches the target), `test_m1_fresh_flash_with_nonblank_6008`.
+Emulator, real boot [tested, `../integration/uds/review_checks.py`]: half-erased guard + Writ -> guard resume to target;
+cut 200 ms into the guard erase -> boot stays, resume to target; cut 74.5 ms after the first FF00 (inside the
+Writ-less window: Writ=0 afterwards) -> 0x5FFFE = FFFF, boot stays, resume to target. With v1.0 the same window
+cut ran the damaged application (`../integration/uds/RESULTS.md`, constructed double fault).
+
+Residual exposure (what this does not cover):
+- Cells that read correctly after an interrupted erase but are marginal (retention). FF01 reads them once; a
+  marker word that reads valid but later flips, or a block whose CRC matches but decays, is outside any check here.
+  The manual (p.981) says a cut erase leaves the block undefined: treat any such block as needing a full re-erase,
+  which the flasher does (G6).
+- CRC-16 collision: a damaged entry whose CRC equals the source or target CRC (about 1 in 65536 per entry) counts as
+  coherent.
+- A cut inside a data-flash command is not modelled by the emulator; by the boot code, a cut Writ program leaves a
+  word that is neither blank nor "Writ", which 0x2102 treats as no Writ: covered by the invariant.
+- Hardware facts not checkable offline: erased code flash reads FFFF at 0x5FFFE [inferred]; erase block = table
+  entry (M2 and FIRST_CONTACT steps check it on the unit).
+
+### M2: neighbour check after every FF00
+
+After each FF00 (and after the guard erase) FF01 of the adjacent table entries must equal their pre-flight CRC (or
+the erased CRC if this run erased them), before any download; otherwise abort with Writ set [tested:
+`test_m2_neighbour_changed_aborts_before_download`; real boot: logged "M2: neighbour ... unchanged" lines].
+
+### M3: driver error code
+
+There is no RAM read in the boot (services 10, 11, 22 fixed DIDs, 3E, 27, 31, 34, 35 table-range upload, 36, 37) and
+the error word is cleared by the boot's deinit, so `EpsFlasher.diagnose_init()` downloads the seven init-only
+variants in turn (`10 02` between them) and reports the first that fails, then the production init as stage 8.
+`ff00()` refuses unless the session's driver is the production driver; `Plan` refuses non-production drivers
+[tested: model ladder for failures at stages 1/4/7/8 and none; real boot: all eight stages pass, a raw FF00 with
+diag s7 -> `7F 31 72`, Writ set, nothing erased].
+
+### M5: P2* and S3
+
+`p2star_s` = 4.0 s per pending window (overall cap 180 s per request unchanged). The boot repeats `7F xx 78` every
+2.5 s (tick_service 0x4A88: counter 0xFFF80DEC reloaded to 5000 after each 78, next one below 0x9C4) and S3 (5000
+ticks, 0xFFF80C8E) is reloaded only by a final response (0x234E) or the 10 02 window and counts only in the main loop
+(0x3A8A), not while the driver runs. 4 s > 2.5 s x 1.5 and < 5 s: a lost final response is noticed at least 1 s
+before S3 would expire. `confirm(plan)` runs in a worker thread on hardware transports while the main thread sends
+`3E 00` every 1.5 s [tested: `test_m5_confirm_keeps_s3_alive`].
+
+### L1: resume needs a reset
+
+The driver re-notifies after every FRESET (DESIGN 12.1). The flasher additionally resumes a unit found in the boot
+only if `22 D100` = 01 (default session, i.e. a reset since the last programming session) or right after
+`recover()`; otherwise it asks for a power cycle (or > 5 s silence: S3 expiry resets the MCU, `uds_task` 0x3A8A).
+The same rule covers 0x3009 (FCU firmware error, G4) and 0x3005-0x3008: the boot's reset re-runs `fcu_init`
+(firmware copy + notification) [tested: `test_l1_resume_needs_a_reset`].
+
+### L4: driver allow-list
+
+`eps_vbf.DRIVER_ALLOW` holds the sha256 of every built variant with its role. `build_driver_vbf`, `Plan` and
+`diagnose_init` refuse anything else. The emulator stub and the header-only dummy go only through `test_only=True` /
+`EpsFlasher(allow_test_driver=True)`, which raises on a transport whose `hardware` attribute is true (the default;
+`transport_panda.PandaTransport.hardware = True`; only `BootModel` and the emulator transport set False).
+
+### L5: lock-bit escape
+
+`release_writ_unchanged(driver_vbf, source)` (CLI `--dry-run-release-writ`, `bench.py release-writ`): only on a unit in
+the boot after a reset; production driver; FF01 of all nine entries must equal the source and the words must be
+valid, else it refuses and changes nothing; then `34` to 0x50000 (segment count 2, no `36`), `37` (NRC ignored),
+`0304` must return 02, `11 01` [tested: model and real boot: FF00 refused by diag s7 -> Writ set -> power cycle ->
+release -> stock application runs, Writ clear, flash unchanged].
+
+### L2 / G6: never program a page twice
+
+The driver accepts any blank page in the window (L2). The manual forbids a second program without erase (p.981), and
+a page whose program was cut can read all FF. Flasher rule: a `34` to a code block is refused unless that block was
+FF00'd in the same boot session (`erased_session`, reset with every driver download). A resumed flash re-erases every
+block it writes, including blocks whose CRC already reads target. The model records any `36` to a block not erased
+in the session (`program_without_erase`), and the interruption sweep and the double-fault sweep assert it stays
+empty [tested: `test_g6_*`].
+
+### G5: erase-cycle manifest
+
+`EpsFlasher(manifest_path=...)` keeps a per-unit JSON (`bench.py` default `unit_cycles.json`) with the erase count of
+every block, written before each FF00 / guard erase is sent, and refuses an erase that would pass `max_cycles` (90;
+the manual guarantees 100, p.1109) [tested: `test_g5_cycle_manifest`].
+
+### Device identification
+
+`identify_device(pim07_vbf, pim08_vbf)` -> 'R5F72A07' / 'R5F72A08' / 'other' from the PIM variants' init result
+[tested: model, three device names].
+
+### Same-content rehearsal VBF
+
+`eps_vbf.py rewrite IMAGE OUT.vbf --blocks 0x30000` builds a VBF that rewrites the given entries (plus the guard
+block 0x50000) with identical content, for the first destructive steps of `../FIRST_CONTACT.md`
+[tested: `test_same_content_rehearsal_30000`].
+
 ## Usage
 
 ```bash
-python3 -m pytest -q mazda/flash/container              # 38 passed, about 1 min [tested]
+python3 -m pytest -q mazda/flash/container              # 74 passed, about 10 min (mostly the two sweeps) [tested]
 
 python3 eps_vbf.py app CURRENT.bin TARGET.bin update.vbf            # minimal: only the 64 KB blocks that differ
 python3 eps_vbf.py app TARGET.bin CURRENT.bin restore.vbf           # the way back
 python3 eps_vbf.py app CURRENT.bin TARGET.bin full.vbf --mode full  # all of 0xC000-0x5FFFF
-python3 eps_vbf.py driver ../driver/flashdrv.bin driver.vbf         # the RAM flash driver
+python3 eps_vbf.py driver ../driver/flashdrv.bin driver.vbf         # the RAM flash driver (allow-listed sha256 only)
+python3 eps_vbf.py driver ../driver/flashdrv_guard.bin guard.vbf    # guard variant, for resumes (M1 below)
+python3 eps_vbf.py rewrite CURRENT.bin same30.vbf --blocks 0x30000  # same-content rehearsal (FIRST_CONTACT step 7)
 python3 eps_vbf.py show update.vbf
 
 # frame-level plan, simulated against boot_model primed with the unit's dump:
-python3 eps_uds_flash.py --dry-run --vbf update.vbf --source CURRENT.bin --target-dump UNIT_DUMP.bin --driver-vbf driver.vbf
+python3 eps_uds_flash.py --dry-run --vbf update.vbf --source CURRENT.bin --target-dump UNIT_DUMP.bin --driver-vbf driver.vbf \
+    --guard-driver-vbf guard.vbf
+python3 bench.py --model CURRENT.bin diag                           # rehearse a FIRST_CONTACT step against the model
 SH2A_IMAGE=CURRENT.bin python3 eps_uds_flash.py --dry-run-recover
 ```
 
@@ -88,10 +222,12 @@ There is no CRC check. "Writ" is the main guard, but the boot *erases* the flag 
 flash, so the app is invalid by its words too. The flasher refuses a container that does not erase the guard first
 and write it last.
 
-The one case this does not cover needs two faults: a guard erase that stops partway with 0x5FFFE still B7C8, then a
-second cut inside a later Writ-less window. The real boot then starts a broken application, which resets on the
-external watchdog about every 72 ms; `recover()` gets back in through the boot's start-up window after each reset
-and the full re-flash completes [tested on a constructed state; `../integration/uds/RESULTS.md`, critical finding 1].
+Before the review fixes one case needed two faults: a guard erase that stops partway with 0x5FFFE still B7C8, then
+a second cut inside a later Writ-less window, after which the real boot started a broken application. The resume now
+takes the guard path first (M1 below), so that sequence no longer exists; what remains is listed under M1. A
+broken application that does start still resets on the external watchdog about every 72 ms, and `recover()` gets back
+in through the boot's start-up window after each reset [tested on a constructed state; `../integration/uds/RESULTS.md`,
+critical finding 1, and `review_m4.py`].
 
 ## Interruption states [tested against the model; rows marked E also on the real boot in the emulator]
 
@@ -121,7 +257,7 @@ A power cut inside a data-flash command (the "Writ" program or the flag-block er
 - ISO-TP: tx 0x730, rx 0x738, functional 0x7DF, every frame DLC 8 padded with 00 [read]. The FC we send is
   `30 00 00`. CFs go out at least 1 ms apart (`cf_gap_s`) even though the boot's FC says STmin 0. 36 payloads are
   0x400 bytes: `74 20 04 02` gives 0x402 [read], rounded down to a page multiple.
-- `7F xx 78` extends the wait to P2* (3 s, below the boot's 5 s S3), repeatedly, up to 180 s per request. Other NRCs
+- `7F xx 78` extends the wait to P2* (4 s, below the boot's 5 s S3; M5 below), repeatedly, up to 180 s per request. Other NRCs
   abort.
 - A `36` whose frame or response is lost is resent (2 retries; the boot re-acks a repeated sequence number without
   writing). A lost `77` is resolved with `FF01` against the block CRC [tested: `test_retry.py`, and on the real boot].

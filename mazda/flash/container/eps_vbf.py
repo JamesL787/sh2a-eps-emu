@@ -159,17 +159,26 @@ def diff_entries(src, dst):
     return [(a, b) for a, b in MEM_TABLE if src[a:b] != dst[a:b]]
 
 
-def plan(src, dst, mode='minimal', allow_ccp_block=False):
-    """Validate the image pair and return (erase_order, data_order), lists of (start, end)."""
+def plan(src, dst, mode='minimal', allow_ccp_block=False, blocks=None):
+    """Validate the image pair and return (erase_order, data_order), lists of (start, end).
+    blocks: explicit table entries to rewrite (start addresses) for a same-content rehearsal (FIRST_CONTACT.md);
+    src may then equal dst; the guard block 0x50000 is always added (erased first, written last)."""
     probs = image_problems(src, 'source') + image_problems(dst, 'target')
     if probs:
         raise BuildError('; '.join(probs))
     if src[:BOOT_END] != dst[:BOOT_END]:
         raise BuildError('images differ in the boot block 0x0-0x7FFF')
     diffs = diff_entries(src, dst)
-    if not diffs:
+    if blocks is not None:
+        sel = {e for e in MEM_TABLE if e[0] in set(blocks)} | {GUARD}
+        if len(sel) != len(set(blocks) | {GUARD[0]}):
+            raise BuildError('blocks %s are not all memory-table entry starts' % [hex(x) for x in blocks])
+        missing = [e for e in diffs if e not in sel]
+        if missing:
+            raise BuildError('images also differ at %s, outside the requested blocks' % missing)
+    elif not diffs:
         raise BuildError('source and target are identical')
-    if mode == 'minimal':
+    elif mode == 'minimal':
         sel = set(diffs) | {GUARD}
     elif mode == 'full':
         sel = {e for e in MEM_TABLE if FULL_RANGE[0] <= e[0] and e[1] <= FULL_RANGE[1]}
@@ -209,9 +218,9 @@ def _assemble(lines, blocks):
     return '\r\n'.join(lines).encode('ascii') + body
 
 
-def build_app_vbf(src, dst, mode='minimal', allow_ccp_block=False):
+def build_app_vbf(src, dst, mode='minimal', allow_ccp_block=False, blocks=None):
     src, dst = bytes(src), bytes(dst)
-    erase, data = plan(src, dst, mode, allow_ccp_block)
+    erase, data = plan(src, dst, mode, allow_ccp_block, blocks)
     use_image(src)
     pn = part_number(dst)
     blocks = [(a, to_file_form(a, dst[a:b])) for a, b in data]
@@ -237,8 +246,42 @@ def build_app_vbf(src, dst, mode='minimal', allow_ccp_block=False):
     return _assemble(_header(fields, comments), blocks)
 
 
-def driver_problems(blob):
+# L4 (review): only these driver blobs may be packaged or sent. sha256 -> (file name, role, VBF part number).
+# Built by ../driver/build.py from one source; this table must equal ../driver/SHA256SUMS (test_review_fixes.py), and
+# test_build.py checks every rebuild against SHA256SUMS, so a change to any byte fails until both are updated on purpose.
+# Roles: 'production' (normal flashing), 'guard' (init also erases 0x50000; no write; only for a resume whose marker
+# words read valid over damaged content), 'diag:K' (init-only diagnostic, stage K; no erase/write code; never FF00),
+# 'diag:pim7' / 'diag:pim8' (init passes only if the product-MAT device name is R5F72A07 / R5F72A08; no erase/write).
+# Driver v1.2 (manual review G2 VBR, G4/G7 FSTATR1 latch, PIM variants).
+DRIVER_ALLOW = {
+    'cabd6ea99e61190171e4c219c5f1c35d241284c700788b57010a71730ab6073f': ('flashdrv.bin', 'production', 'ZP01-EPSFD-C'),
+    'acab5e39b6da69602c3a2c3cad75818350d3bfebb41282b05c4bb4978fa0fcd1': ('flashdrv_guard.bin', 'guard', 'ZP01-EPSFG-C'),
+    '29445bb6ccf08185967e2fce689817966e290a8e5f4757d9a024978522544a4e': ('flashdrv_diag_s1.bin', 'diag:1', 'ZP01-EPSD1-C'),
+    'af0033e0bd56622c4c220c407eff62b19972864628022ef8cc0a5b351f596d07': ('flashdrv_diag_s2.bin', 'diag:2', 'ZP01-EPSD2-C'),
+    '83f4a5ad1f0ce1e9de35479360101e69f9edff75af05430da01dc6d0ebf40389': ('flashdrv_diag_s3.bin', 'diag:3', 'ZP01-EPSD3-C'),
+    '8c00805d62dc307b063025df760093fb7078e00dcf37034e94a7cfec0cc0e409': ('flashdrv_diag_s4.bin', 'diag:4', 'ZP01-EPSD4-C'),
+    '68707612d64ae14be90669385bc16e00d54a85c1377a8f52d3fc38d0abf3354c': ('flashdrv_diag_s5.bin', 'diag:5', 'ZP01-EPSD5-C'),
+    '45d7f206a4d40cf2d0581a4b546c1e19947c520bfbc64540b5fa3e1c0e9e3906': ('flashdrv_diag_s6.bin', 'diag:6', 'ZP01-EPSD6-C'),
+    'e909a40472e1f17a50bc01988b750169fe8bb563b6950fd3da537dfd240e0347': ('flashdrv_diag_s7.bin', 'diag:7', 'ZP01-EPSD7-C'),
+    '161275381d396f499288063bf4abf97763da59063c86d36b5d4c2f895b9f9452': ('flashdrv_diag_pim07.bin', 'diag:pim7', 'ZP01-EPSP7-C'),
+    '5d4ea627c64a8ee4340f8208d9f66adc9e64b6fa06fb486dd5e177e5b39ed657': ('flashdrv_diag_pim08.bin', 'diag:pim8', 'ZP01-EPSP8-C'),
+}
+
+
+def driver_role(blob, test_only=False):
+    """'production' | 'guard' | 'diag:K' for an allow-listed blob; 'test' for anything else when test_only
+    (emulator stub, header-only dummy: never for hardware); None otherwise."""
+    e = DRIVER_ALLOW.get(hashlib.sha256(bytes(blob)).hexdigest())
+    if e:
+        return e[1]
+    return 'test' if test_only else None
+
+
+def driver_problems(blob, test_only=False):
     p = []
+    if driver_role(blob, test_only) is None:
+        p.append('driver sha256 %s is not on the allow-list (DRIVER_ALLOW); the emulator stub and the dummy '
+                 'are test-only' % hashlib.sha256(bytes(blob)).hexdigest()[:16])
     if not 0x14 <= len(blob) <= DRIVER_MAX:
         p.append('driver size 0x%X, must be 0x14..0x%X' % (len(blob), DRIVER_MAX))
     if len(blob) >= 4 and (blob[0], blob[2], blob[3]) != (0x01, 0x50, 0x22):
@@ -251,14 +294,17 @@ def driver_problems(blob):
     return p
 
 
-def build_driver_vbf(blob, part='ZP01-EPSFD-A'):
+def build_driver_vbf(blob, part=None, test_only=False):
     blob = bytes(blob)
-    p = driver_problems(blob)
+    p = driver_problems(blob, test_only)
     if p:
         raise BuildError('; '.join(p))
+    e = DRIVER_ALLOW.get(hashlib.sha256(blob).hexdigest())
+    part = part or (e[2] if e else 'TEST-ONLY-NOT-FOR-HW')
     comments = ['Built by sh2a-eps-emu mazda/flash/container/eps_vbf.py. Not a Mazda or Volvo tool output.',
                 'HIS flash driver for the KJ01 boot: RAM 0xFFF80000, plain (RAM targets are not obfuscated).',
-                'Bytes: %d  sha256 %s' % (len(blob), hashlib.sha256(blob).hexdigest())]
+                'Bytes: %d  sha256 %s  role %s' % (len(blob), hashlib.sha256(blob).hexdigest(),
+                                                   e[1] + ' (' + e[0] + ')' if e else 'TEST ONLY, never for hardware')]
     fields = [('description', '{ "KSD5 EPS RAM flash driver" }'), ('sw_part_number', '"%s"' % part),
               ('sw_part_type', 'SBL'), ('data_format_identifier', '0x00'), ('network', 'CAN_HS'),
               ('ecu_address', '0x730'), ('frame_format', 'CAN_STANDARD'), ('call', '0x%08X' % DRIVER_ADDR)]
@@ -339,7 +385,10 @@ def main(argv=None):
     a1.add_argument('--mode', choices=('minimal', 'full'), default='minimal')
     a1.add_argument('--allow-ccp-block', action='store_true', help='permit blocks in 0x8000-0xBFFF')
     a2 = sub.add_parser('driver')
-    a2.add_argument('driver'); a2.add_argument('out'); a2.add_argument('--part-number', default='ZP01-EPSFD-A')
+    a2.add_argument('driver'); a2.add_argument('out'); a2.add_argument('--part-number', default=None, help='default: from the allow-list')
+    a5 = sub.add_parser('rewrite', help='same-content rehearsal: rewrite the given blocks of IMAGE with themselves '
+                        '(the guard block 0x50000 is always included)')
+    a5.add_argument('image'); a5.add_argument('out'); a5.add_argument('--blocks', required=True, help='e.g. 0x30000')
     a3 = sub.add_parser('show')
     a3.add_argument('vbf')
     a = ap.parse_args(argv)
@@ -349,6 +398,9 @@ def main(argv=None):
             out = build_app_vbf(src, dst, a.mode, a.allow_ccp_block)
         elif a.cmd == 'driver':
             out = build_driver_vbf(open(a.driver, 'rb').read(), a.part_number)
+        elif a.cmd == 'rewrite':
+            img = open(a.image, 'rb').read()
+            out = build_app_vbf(img, img, blocks=[int(x, 0) for x in a.blocks.split(',')])
         else:
             show(a.vbf)
             return 0

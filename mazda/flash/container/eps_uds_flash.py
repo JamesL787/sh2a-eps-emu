@@ -21,7 +21,13 @@ Sequence (EpsFlasher.flash):
   5  34 driver, 36.., 37 (CRC checked), 31 01 03 01
   6  31 01 FF 01 over all 9 table entries: blocks outside the VBF must equal the source (= target)
      there; blocks inside it must equal the source too unless allow_resume. Nothing erased before this.
-  7  31 01 FF 00 per erase entry, in the VBF's erase order (guard block 0x50000 first)
+     Plus FF01 over the two validity words (0xC000, 0x5FFFE; a 2-byte CRC-16 is a bijection, so it reads the
+     word). Review M1: an FF00 is sent only if the words read invalid or every entry holds one complete
+     image (all source or all target). Valid words over damaged content -> 10 02, guard driver, whose init
+     erases 0x50000 without touching data flash, then check 0x5FFFE = FFFF (needs guard_driver_vbf).
+  7  31 01 FF 00 per erase entry, in the VBF's erase order (guard block 0x50000 first); before every FF00
+     after the first, 0x5FFFE must read FFFF; after every FF00, FF01 of the neighbouring table entries
+     must be unchanged (review M2), else abort with "Writ" set
   8  per block: 34, 36 x n, 37 (CRC must equal the VBF block CRC, else abort with "Writ" set)
   9  31 01 FF 01 over all 9 entries again: must equal the target image
   10 31 01 03 04 -> must be 10 02 (valid)
@@ -29,6 +35,7 @@ Sequence (EpsFlasher.flash):
 """
 import argparse
 import hashlib
+import json
 import os
 import struct
 import sys
@@ -47,7 +54,10 @@ RECOVERY_FRAME = bytes([0x02, 0x10, 0x02, 0, 0, 0, 0, 0])
 
 
 class Transport:
-    """Interface the emulator and the hardware transports implement. Keep it exactly like this."""
+    """Interface the emulator and the hardware transports implement. Keep it exactly like this.
+    `hardware`: True unless a simulated transport says otherwise (fail-safe). Test-only drivers (emulator stub,
+    dummy) are refused on any transport with hardware = True (review L4)."""
+    hardware = True
 
     def send(self, arb_id: int, data: bytes) -> None:
         raise NotImplementedError
@@ -196,9 +206,13 @@ class IsoTp:
 
 
 class Uds:
-    def __init__(self, tr, log, cf_gap_s=0.001, p2_s=0.5, p2star_s=3.0, max_pending_s=180.0, keepalive_s=2.0):
-        # p2star_s: the boot's S3 is 5 s [tested]; a lost final response after 7F xx 78 must be noticed and the
-        # request resent before S3 expires. Longest boot operation measured: 64 KB erase 1.19 s at Table 30.25 max.
+    def __init__(self, tr, log, cf_gap_s=0.001, p2_s=0.5, p2star_s=4.0, max_pending_s=180.0, keepalive_s=2.0):
+        # p2star_s (review M5): wait per response-pending window. The boot repeats 7F xx 78 every 2.5 s while busy
+        # (tick_service 0x4A88-0x4A9E: counter 0xFFF80DEC reloaded to 5000 ticks, frame resent below 0x9C4) and S3
+        # (5000 ticks, 0xFFF80C8E) is reloaded only by the final response (0x234E) and does not run while the boot
+        # is busy in the driver. 4.0 s > 2.5 s x 1.5 (a tick up to 60 % slow is not a false timeout) and < 5 s, so a
+        # lost final response is noticed >= 1 s before S3 expires and an idempotent request can be resent in time.
+        # max_pending_s (overall cap per request) is unchanged.
         self.tr, self.log = tr, log
         self.tp = IsoTp(tr, log, cf_gap_s=cf_gap_s)
         self.p2_s, self.p2star_s, self.max_pending_s, self.keepalive_s = p2_s, p2star_s, max_pending_s, keepalive_s
@@ -268,9 +282,10 @@ def expect(resp, prefix, what):
 class Plan:
     """Everything the flash needs, verified offline before any frame is sent."""
 
-    def __init__(self, vbf_bytes, driver_vbf_bytes, source_img):
+    def __init__(self, vbf_bytes, driver_vbf_bytes, source_img, test_only=False, guard_vbf_bytes=None):
         self.vbf = V.parse_vbf(vbf_bytes)
         self.drv = V.parse_vbf(driver_vbf_bytes)
+        self.guard = V.parse_vbf(guard_vbf_bytes) if guard_vbf_bytes else None
         src = bytes(source_img)
         p = V.image_problems(src, 'source')
         if p:
@@ -286,9 +301,22 @@ class Plan:
         # driver
         if len(self.drv.blocks) != 1 or self.drv.blocks[0][0] != V.DRIVER_ADDR:
             raise FlashError('driver VBF must hold one block at 0xFFF80000')
-        dp = V.driver_problems(self.drv.blocks[0][1])
+        dp = V.driver_problems(self.drv.blocks[0][1], test_only)
         if dp:
             raise FlashError('; '.join(dp))
+        self.drv_role = V.driver_role(self.drv.blocks[0][1], test_only)
+        if self.drv_role not in ('production', 'test'):
+            raise FlashError('flash() needs the production driver, got role %r' % self.drv_role)
+        self.guard_role = None
+        if self.guard:
+            if len(self.guard.blocks) != 1 or self.guard.blocks[0][0] != V.DRIVER_ADDR:
+                raise FlashError('guard driver VBF must hold one block at 0xFFF80000')
+            gp = V.driver_problems(self.guard.blocks[0][1], test_only)
+            if gp:
+                raise FlashError('; '.join(gp))
+            self.guard_role = V.driver_role(self.guard.blocks[0][1], test_only)
+            if self.guard_role not in ('guard', 'test'):
+                raise FlashError('guard_driver_vbf has role %r, want guard' % self.guard_role)
         # application blocks
         blocks = self.vbf.blocks
         if not 1 <= len(blocks) <= V.MAX_DATA_DOWNLOADS:
@@ -341,12 +369,55 @@ def dump_problems(plan, dump):
     return out
 
 
+_ERASED_CRC = {}
+_WORD_AT = {}
+
+
+def erased_crc(e):
+    """FF01 CRC of an erased table entry. The file form depends on the image's byte cipher, so this is per image."""
+    k = (V.secrets(), e)
+    if k not in _ERASED_CRC:
+        _ERASED_CRC[k] = V.crc16(V.to_file_form(e[0], b'\xFF' * (e[1] - e[0])))
+    return _ERASED_CRC[k]
+
+
+def _word_table(addr):
+    """CRC-16 of the 2-byte file form at addr -> flash word. CRC-16 over 16 bits is a bijection."""
+    k = (V.secrets(), addr)
+    if k not in _WORD_AT:
+        _WORD_AT[k] = {V.crc16(V.to_file_form(addr, struct.pack('>H', w))): w for w in range(0x10000)}
+        assert len(_WORD_AT[k]) == 0x10000
+    return _WORD_AT[k]
+
+
+def markers_valid(w_c000, w_5fffe):
+    """boot app_valid_check 0x2102, code-flash part: 0xC000 == 4837 and 0x5FFFE in {B7C8, 4837}."""
+    return w_c000 == V.VALID_WORD and w_5fffe in (0xFFFF - V.VALID_WORD, V.VALID_WORD)
+
+
 class EpsFlasher:
-    def __init__(self, transport, log_sink=print, frames=False, cf_gap_s=0.001):
+    def __init__(self, transport, log_sink=print, frames=False, cf_gap_s=0.001, allow_test_driver=False,
+                 manifest_path=None, max_cycles=90, image=None):
+        """manifest_path: JSON file with this unit's erase count per block (manual p.1109: 100 program/erase cycles
+        guaranteed). Every FF00 and guard erase is counted before it is sent; an erase that would take a block past
+        max_cycles is refused. Keep one manifest per physical unit.
+        image: the unit's own code flash dump; its boot block gives the key for steps that unlock without a source
+        image (diagnose_init, identify_device). flash() and release_writ_unchanged() use their source image."""
         self.tr = transport
+        if image is not None:
+            V.use_image(image)
+        if allow_test_driver and getattr(transport, 'hardware', True):
+            raise FlashError('allow_test_driver is for simulated transports only; this transport is hardware')
+        self.allow_test_driver = allow_test_driver
         self.log = Log(log_sink, frames)
         self.uds = Uds(transport, self.log, cf_gap_s=cf_gap_s)
         self.erased = False
+        self.driver_role = None         # role of the driver initialised in this session (None = none)
+        self.erased_session = set()     # table entries erased in the current boot session (manual review G6)
+        self.manifest_path, self.max_cycles = manifest_path, max_cycles
+        self.cycles = {}
+        if manifest_path and os.path.exists(manifest_path):
+            self.cycles = {int(k, 16): v for k, v in json.load(open(manifest_path))['erase_cycles'].items()}
 
     def say(self, msg):
         self.log(self.tr.now(), '== ' + msg)
@@ -354,8 +425,8 @@ class EpsFlasher:
     def _fail(self, msg):
         e = FlashError(msg)
         e.erased = self.erased
-        self.say('ABORT: %s%s' % (msg, ' (erase done: ECU stays in boot, "Writ" set; re-run with allow_resume)'
-                                   if self.erased else ' (nothing erased)'))
+        self.say('ABORT: %s%s' % (msg, ' (erase done: ECU stays in boot, "Writ" set; power-cycle it, then re-run '
+                                        'with allow_resume)' if self.erased else ' (nothing erased)'))
         raise e
 
     def read_did(self, did, n=None):
@@ -400,7 +471,65 @@ class EpsFlasher:
         r = self.uds.request(b'\x27\x02' + key)
         expect(r, [0x67, 0x02], '27 02')
 
+    def count_erase(self, a):
+        """Manual review G5 / p.1109: log and persist the running erase count of block a before erasing it."""
+        n = self.cycles.get(a, 0) + 1
+        if n > self.max_cycles:
+            self._fail('block 0x%05X would reach %d erase cycles (limit %d; manual guarantees 100)' % (a, n, self.max_cycles))
+        self.cycles[a] = n
+        self.say('P/E cycles: 0x%05X erase #%d' % (a, n))
+        if self.manifest_path:
+            tmp = self.manifest_path + '.tmp'
+            json.dump({'erase_cycles': {'0x%05X' % k: v for k, v in sorted(self.cycles.items())},
+                       'note': 'erase count per block of this unit, counted before each erase is sent'},
+                      open(tmp, 'w'), indent=1)
+            os.replace(tmp, self.manifest_path)
+
+    def load_driver(self, drv_vbf_parsed, role):
+        """34/36/37 + 31 01 0301. Raises NegativeResponse(0x22) if init fails (driver error code stays in RAM)."""
+        drv_addr, drv, drv_crc = drv_vbf_parsed.blocks[0]
+        self.erased_session = set()
+        self.download(drv_addr, drv, drv_crc, 'driver (%s)' % role)
+        self.driver_role = None
+        if role == 'guard':
+            self.count_erase(V.GUARD[0])            # the guard variant's init erases 0x50000
+        r = self.uds.request(b'\x31\x01\x03\x01\x00\x00\x00\x00')
+        expect(r, [0x71, 0x01, 0x03, 0x01, 0x10], '0301 driver init')
+        self.driver_role = role
+
+    def restart_session(self):
+        """10 02 inside the boot: no reset, driver wiped, segment count 0, security relocked."""
+        self.driver_role = None
+        r = self.uds.request(b'\x10\x02')
+        expect(r, [0x50, 0x02], '10 02 (in boot)')
+        self.check_boot()
+        self.unlock()
+
+    def read_word(self, addr):
+        return _word_table(addr)[self.range_crc(addr, addr + 2)]
+
+    def read_markers(self):
+        return self.read_word(0xC000), self.read_word(0x5FFFE)
+
+    def ff00(self, a, b):
+        """The only place an FF00 is sent. Refused with a diagnostic (or no) driver: the boot programs "Writ"
+        before it calls the driver, so even a refused FF00 leaves the unit in boot (RESULTS D2)."""
+        if self.driver_role != 'production' and not (self.driver_role == 'test' and self.allow_test_driver):
+            self._fail('FF00 refused: driver in this session is %r, not the production driver' % self.driver_role)
+        self.count_erase(a)
+        self.erased = True
+        r = self.uds.request(b'\x31\x01\xFF\x00' + struct.pack('>II', a, b - a))
+        expect(r, [0x71, 0x01, 0xFF, 0x00, 0x10], 'FF00 erase')
+        self.erased_session.add(a)
+
     def download(self, addr, data, crc_expect, what):
+        if addr < V.DRIVER_ADDR:
+            # manual review G6 / p.981: never program a page twice. A page whose program was cut (reset, power loss,
+            # 0x3004) can read all FF, so blankness proves nothing: every block is written only after an FF00 of
+            # it in this same boot session (a resumed flash re-erases every block it writes).
+            e = V.MEM_TABLE[V.table_index(addr)]
+            if e[0] not in self.erased_session:
+                self._fail('refusing 34 to 0x%05X: block not erased in this session' % addr)
         r = self.uds.request(b'\x34\x00\x44' + struct.pack('>II', addr, len(data)))
         expect(r, [0x74], '34 ' + what)
         lfi = r[1] >> 4
@@ -444,13 +573,52 @@ class EpsFlasher:
         expect(r, [0x71, 0x01, 0xFF, 0x01, 0x10], 'FF01')
         return struct.unpack('>H', r[5:7])[0]
 
-    def flash(self, vbf_bytes, driver_vbf_bytes, source_img, target_dump, allow_resume=False, confirm=None):
+    def _call_keeping_session(self, fn, *args):
+        """Run fn (e.g. the operator's confirm prompt) while S3 is kept alive. On a hardware transport fn runs in
+        a worker thread and this thread sends 3E 00 every 1.5 s (only this thread touches the transport). On a
+        simulated transport no time passes while fn runs, so it is called directly."""
+        if not getattr(self.tr, 'hardware', True):
+            return fn(*args)
+        import threading
+        box = {}
+        th = threading.Thread(target=lambda: box.setdefault('r', fn(*args)), daemon=True)
+        th.start()
+        while th.is_alive():
+            self.uds.idle(1.5)
+            th.join(0.0)
+        return box.get('r')
+
+    def _entry_states(self, p):
+        """FF01 over all 9 entries -> {entry: crc}."""
+        return {e: self.range_crc(*e) for e in V.MEM_TABLE}
+
+    def _check_neighbours(self, p, entry, crcs, erased_so_far):
+        """Review M2: after FF00 of `entry`, the adjacent table entries must be what they were (pre-flight CRC),
+        or erased if this run already erased them. Catches an erase block larger than the table entry."""
+        i = V.MEM_TABLE.index(entry)
+        for j in (i - 1, i + 1):
+            if not 0 <= j < len(V.MEM_TABLE):
+                continue
+            n = V.MEM_TABLE[j]
+            want = erased_crc(n) if n in erased_so_far else crcs[n]
+            got = self.range_crc(*n)
+            if got != want:
+                self._fail('after FF00 0x%05X: neighbour 0x%05X-0x%05X changed (CRC %04X, want %04X): erase block '
+                           'larger than the table entry? Stopping before any download' % (entry[0], n[0], n[1] - 1, got, want))
+            self.say('M2: neighbour 0x%05X unchanged after FF00 0x%05X' % (n[0], entry[0]))
+
+    def flash(self, vbf_bytes, driver_vbf_bytes, source_img, target_dump, allow_resume=False, confirm=None,
+              guard_driver_vbf=None, recovered=False):
         """Flash. `target_dump` is a full 384 KB read of this very unit (CCP), mandatory: every block
         that will be erased must be identical in the dump and in the VBF's source image, because those
         blocks are rewritten whole from an image that may come from another car. `confirm(plan)` is
         called after the pre-flight checks and before the first erase; it must return True or the flash
-        stops there (nothing erased)."""
-        p = Plan(vbf_bytes, driver_vbf_bytes, source_img)
+        stops there (nothing erased); S3 is kept alive while it runs.
+        guard_driver_vbf: the guard variant (flashdrv_guard.bin), needed only when a resume finds valid marker
+        words over damaged content (review M1). recovered=True: the caller has just entered the boot through
+        the start-up window (recover()), i.e. right after a reset."""
+        p = Plan(vbf_bytes, driver_vbf_bytes, source_img, test_only=self.allow_test_driver,
+                 guard_vbf_bytes=guard_driver_vbf)
         for msg in dump_problems(p, target_dump):
             self._fail(msg)
         self.say('target dump sha256 %s matches the source in every block to be erased'
@@ -466,32 +634,67 @@ class EpsFlasher:
             self.say('ECU is already in the boot (KJ01): earlier flash interrupted?')
             if not allow_resume:
                 self._fail('ECU in boot; use allow_resume after checking why')
+            # review L1: a driver error (FCU reset) in an earlier run may leave the FCU un-notified until the next
+            # MCU reset. A reset always ends in the boot's default session (D100 = 01) unless the window was used.
+            if not recovered and self.read_did(0xD100) != b'\x01':
+                self._fail('ECU is still in the programming session of an earlier run: power-cycle it (or let S3 '
+                           'expire, > 5 s without requests) so the boot restarts the FCU, then resume')
         self.enter_programming()
         self.check_boot()
         self.unlock()
-        drv_addr, drv, drv_crc = p.drv.blocks[0]
-        self.download(drv_addr, drv, drv_crc, 'driver')
-        r = self.uds.request(b'\x31\x01\x03\x01\x00\x00\x00\x00')
-        expect(r, [0x71, 0x01, 0x03, 0x01, 0x10], '0301 driver init')
+        self.load_driver(p.drv, p.drv_role)
         # pre-flight over the whole erasable flash, before any erase
         written = set(p.data)
+        crcs = self._entry_states(p)
+        state = {}
         for e in V.MEM_TABLE:
-            c = self.range_crc(*e)
+            c = crcs[e]
+            state[e] = 'S' if c == p.src_crc[e] else 'T' if c == p.tgt_crc[e] else 'E' if c == erased_crc(e) else 'U'
             if e not in written:
                 if c != p.src_crc[e]:
                     self._fail('0x%05X-0x%05X holds unexpected content (CRC %04X, want %04X); refusing' % (e[0], e[1] - 1, c, p.src_crc[e]))
             elif c != p.src_crc[e]:
-                state = 'target' if c == p.tgt_crc[e] else 'unknown'
                 if not allow_resume:
-                    self._fail('0x%05X-0x%05X is not the source image (%s content)' % (e[0], e[1] - 1, state))
-                self.say('resume: 0x%05X-0x%05X holds %s content, will be rewritten' % (e[0], e[1] - 1, state))
-        self.say('pre-flight passed: ECU flash matches the expected source')
-        if confirm is not None and not confirm(p):
+                    self._fail('0x%05X-0x%05X is not the source image (%s content)' % (e[0], e[1] - 1, state[e]))
+                self.say('resume: 0x%05X-0x%05X holds %s content, will be rewritten'
+                         % (e[0], e[1] - 1, {'T': 'target', 'E': 'erased', 'U': 'unknown'}[state[e]]))
+        # review M1: what would the boot start if "Writ" vanished now (FF00's flag-block erase window)?
+        w_c, w_g = self.read_markers()
+        valid = markers_valid(w_c, w_g)
+        coherent = all(state[e] == 'S' for e in p.data) or all(state[e] == 'T' for e in p.data)
+        self.say('M1: words 0xC000=%04X 0x5FFFE=%04X (%s), content %s' % (
+            w_c, w_g, 'valid' if valid else 'invalid', ''.join(state[e] for e in p.data) + (' coherent' if coherent else ' NOT coherent')))
+        need_guard = valid and not coherent
+        if need_guard and p.guard is None:
+            self._fail('marker words read valid over damaged content: the first FF00 would open the Writ-less '
+                       'window over a startable damaged application. Re-run with guard_driver_vbf '
+                       '(flashdrv_guard.bin), which erases 0x50000 without touching data flash')
+        self.say('pre-flight passed%s' % (' (guard erase needed before any FF00)' if need_guard else ''))
+        if confirm is not None and not self._call_keeping_session(confirm, p):
             self._fail('not confirmed')
-        for a, b in p.erase:
+        erased = set()
+        if need_guard:
+            self.say('M1: guard driver: 10 02, download, 0301 erases 0x50000 (data flash and "Writ" untouched)')
+            self.restart_session()
             self.erased = True
-            r = self.uds.request(b'\x31\x01\xFF\x00' + struct.pack('>II', a, b - a))
-            expect(r, [0x71, 0x01, 0xFF, 0x00, 0x10], 'FF00 erase')
+            self.load_driver(p.guard, p.guard_role)
+            w_g = self.read_word(0x5FFFE)
+            cg = self.range_crc(*V.GUARD)
+            if w_g != 0xFFFF or cg != erased_crc(V.GUARD):
+                self._fail('after the guard erase 0x5FFFE reads %04X, block CRC %04X (want FFFF / %04X)' % (w_g, cg, erased_crc(V.GUARD)))
+            erased.add(V.GUARD)
+            self._check_neighbours(p, V.GUARD, crcs, erased)
+            self.say('M1: 0x50000 erased and reads blank; FF00 windows are now harmless')
+            self.restart_session()                  # the guard variant has no write: back to the production driver
+            self.load_driver(p.drv, p.drv_role)
+        for i, (a, b) in enumerate(p.erase):
+            if i > 0 or need_guard:
+                w = self.read_word(0x5FFFE)
+                if w != 0xFFFF:
+                    self._fail('before FF00 0x%05X: 0x5FFFE reads %04X, want FFFF (guard block not erased)' % (a, w))
+            self.ff00(a, b)
+            erased.add((a, b))
+            self._check_neighbours(p, (a, b), crcs, erased)
         for (a, d, c) in p.vbf.blocks:
             self.download(a, d, c, 'block 0x%05X' % a)
         for e in V.MEM_TABLE:
@@ -507,6 +710,129 @@ class EpsFlasher:
         self.uds.keepalive_on = False
         self.say('flashed; ECU reset')
         return p
+
+    def diagnose_init(self, diag_vbfs, production_vbf=None):
+        """Review M3: identify a failing driver init stage from NRCs alone. diag_vbfs: the diagnostic variants
+        flashdrv_diag_s1..s7 in order; production_vbf (optional) is stage 8 (adds the clock notification).
+        Each: (10 02 in boot), 27, download, 31 01 0301. Returns (first failing stage or None, [(stage, result)]).
+        Sends no FF00 and touches no flash (diag erase/write refuse everything; ff00() refuses them too).
+        Unit must already be in the boot programming session (enter_programming) or in the app."""
+        ladder = []
+        for vb in diag_vbfs:
+            d = V.parse_vbf(vb)
+            role = V.driver_role(d.blocks[0][1])
+            if not role or not role.startswith('diag:') or role.startswith('diag:pim'):
+                raise FlashError('diagnose_init: %r is not a stage diagnostic variant' % role)
+            ladder.append((int(role[5:]), d, role))
+        if production_vbf:
+            d = V.parse_vbf(production_vbf)
+            if V.driver_role(d.blocks[0][1]) != 'production':
+                raise FlashError('diagnose_init: production_vbf is not the production driver')
+            ladder.append((8, d, 'production'))
+        if [k for k, _, _ in ladder] != sorted(k for k, _, _ in ladder):
+            raise FlashError('diagnose_init: variants out of order')
+        where, _ = self.identify()
+        if where == 'app':
+            self.enter_programming()
+        else:
+            r = self.uds.request(b'\x10\x02')
+            expect(r, [0x50, 0x02], '10 02')
+            self.uds.keepalive_on = True
+        self.check_boot()
+        self.unlock()
+        out, first = [], None
+        for n, (k, d, role) in enumerate(ladder):
+            if n:
+                self.restart_session()
+            try:
+                self.load_driver(d, role)
+                out.append((k, 'ok'))
+                self.say('diag stage %d (%s): init passed' % (k, role))
+            except NegativeResponse as e:
+                out.append((k, 'NRC %02X' % e.nrc))
+                self.say('diag stage %d (%s): init FAILED, NRC %02X' % (k, role, e.nrc))
+                if e.nrc == 0x22 and first is None:
+                    first = k
+                break
+        self.restart_session()           # wipes the diagnostic driver; no FF00 was sent, "Writ" untouched
+        self.driver_role = None
+        return first, out
+
+    def identify_device(self, pim07_vbf, pim08_vbf):
+        """Manual review section 6: which MCU is this? Each PIM variant's 0301 is positive only if the product-MAT
+        device name is R5F72A07 / R5F72A08. No erase or write code in either. Unit must be in the boot programming
+        session (enter_programming / enter_programming_boot). Returns 'R5F72A07', 'R5F72A08' or 'other'."""
+        out = 'other'
+        for vb, name in ((pim07_vbf, 'R5F72A07'), (pim08_vbf, 'R5F72A08')):
+            d = V.parse_vbf(vb)
+            role = V.driver_role(d.blocks[0][1])
+            if role != 'diag:pim' + name[-1]:
+                raise FlashError('identify_device: %r is not the %s variant' % (role, name))
+            try:
+                self.load_driver(d, role)
+                out = name
+                self.say('device name reads %s' % name)
+            except NegativeResponse as e:
+                if e.nrc != 0x22:
+                    raise
+                self.say('device name is not %s (NRC 22)' % name)
+            self.restart_session()
+            if out != 'other':
+                break
+        return out
+
+    def release_writ_unchanged(self, driver_vbf_bytes, source_img):
+        """Review L5: the lock-bit escape. After an FF00 that the driver refused (e.g. lock bit, 0x91xx -> NRC 0x72)
+        the unit sits in boot with "Writ" set and nothing erased. Clears "Writ" without any erase, but only after
+        proving that every table entry still equals the source image and the marker words are valid:
+        driver, FF01 x 9 + words, 34 to one entry (segment count 2, no 36), 37 (NRC ignored), 0304 -> 02, 11 01.
+        Refuses (nothing changed) if any entry differs: then a normal resume is the way out."""
+        src = bytes(source_img)
+        if V.image_problems(src, 'source'):
+            raise FlashError('; '.join(V.image_problems(src, 'source')))
+        V.use_image(src)
+        drv = V.parse_vbf(driver_vbf_bytes)
+        role = V.driver_role(drv.blocks[0][1], self.allow_test_driver)
+        if role not in ('production', 'test'):
+            raise FlashError('release_writ_unchanged needs the production driver')
+        where, _ = self.identify()
+        if where != 'boot':
+            self._fail('unit is not in the boot: nothing to release')
+        if self.read_did(0xD100) != b'\x01':
+            self._fail('unit still in an earlier programming session: power-cycle first')
+        self.enter_programming_boot()
+        self.load_driver(drv, role)
+        for e in V.MEM_TABLE:
+            c, want = self.range_crc(*e), V.crc16(V.to_file_form(e[0], src[e[0]:e[1]]))
+            if c != want:
+                self._fail('0x%05X-0x%05X differs from the source (CRC %04X, want %04X): not releasing; resume the '
+                           'flash instead' % (e[0], e[1] - 1, c, want))
+        w_c, w_g = self.read_markers()
+        if not markers_valid(w_c, w_g):
+            self._fail('marker words invalid (%04X %04X): not releasing' % (w_c, w_g))
+        self.say('L5: every entry equals the source and the words are valid; releasing "Writ" without erase')
+        r = self.uds.request(b'\x34\x00\x44' + struct.pack('>II', V.GUARD[0], V.GUARD[1] - V.GUARD[0]))
+        expect(r, [0x74], '34 (segment count only)')
+        try:
+            self.uds.request(b'\x37')
+        except NegativeResponse as e:
+            self.say('37 -> NRC %02X (expected: no data sent; transfer closed)' % e.nrc)
+        r = self.uds.request(b'\x31\x01\x03\x04')
+        expect(r, [0x71, 0x01, 0x03, 0x04, 0x10], '0304')
+        if r[5:6] != b'\x02':
+            self._fail('0304 reports %s, not valid; not resetting' % hx(r[5:6]))
+        r = self.uds.request(b'\x11\x01')
+        expect(r, [0x51, 0x01], '11 01')
+        self.uds.keepalive_on = False
+        self.say('released; ECU reset into the unchanged application')
+
+    def enter_programming_boot(self):
+        """10 02 when the unit is already in the boot (default session): answered directly, no reset."""
+        r = self.uds.request(b'\x10\x02')
+        expect(r, [0x50, 0x02, 0x00, 0x19, 0x01, 0xF4], '10 02')
+        self.uds.keepalive_on = True
+        self.check_boot()
+        self.unlock()
 
     def check_after(self, part, wait_s=30.0):
         """Poll F188 until the application answers. Warning only: the flash itself is complete."""
@@ -567,6 +893,14 @@ def main(argv=None):
     ap.add_argument('--target-dump', help='full read of the actual unit (required); the model is primed with it')
     ap.add_argument('--dummy-driver', action='store_true', help='placeholder driver (dry run only)')
     ap.add_argument('--resume', action='store_true')
+    ap.add_argument('--guard-driver-vbf', help='flashdrv_guard VBF (review M1; needed when a resume finds valid words '
+                    'over damaged content)')
+    ap.add_argument('--dry-run-diagnose', action='store_true', help='review M3: init ladder with --diag-vbf x7 '
+                    '(+ --driver-vbf as stage 8) against the model; --fail-at K makes the model fail stage K')
+    ap.add_argument('--diag-vbf', nargs='+', default=[])
+    ap.add_argument('--fail-at', type=int)
+    ap.add_argument('--dry-run-release-writ', action='store_true', help='review L5: release a stuck "Writ" without '
+                    'erasing, against a model in boot with Writ set over --source')
     ap.add_argument('--no-frames', action='store_true', help='UDS level only')
     a = ap.parse_args(argv)
     import boot_model
@@ -579,6 +913,22 @@ def main(argv=None):
         ok = recover(m, timeout_s=3.0)
         print('in boot:', ok, 'state', m.state)
         return 0 if ok else 1
+    if a.dry_run_diagnose:
+        sys.path.insert(0, os.path.dirname(HERE))
+        import inputs
+        img = inputs.read('SH2A_IMAGE', inputs.IMAGE_WHAT)
+        m = boot_model.BootModel(img); m.advance(0.5); m.init_fails_at = a.fail_at
+        first, out = EpsFlasher(m, frames=not a.no_frames, image=img).diagnose_init(
+            [open(x, 'rb').read() for x in a.diag_vbf], open(a.driver_vbf, 'rb').read() if a.driver_vbf else None)
+        print('== first failing init stage: %s; ladder %s' % (first, out))
+        return 0
+    if a.dry_run_release_writ:
+        src = open(a.source, 'rb').read()
+        m = boot_model.BootModel(src, writ=True); m.advance(0.5)
+        EpsFlasher(m, frames=not a.no_frames).release_writ_unchanged(open(a.driver_vbf, 'rb').read(), src)
+        m.advance(m.t + 0.5)
+        print('== Writ %s, state %s, flash unchanged %s' % (m.writ, m.state, bytes(m.flash) == src))
+        return 0
     if not a.dry_run:
         ap.error('only --dry-run / --dry-run-recover exist here; real hardware goes through transport_panda.py')
     if not a.target_dump:
@@ -586,11 +936,12 @@ def main(argv=None):
     src = open(a.source, 'rb').read()
     dump = open(a.target_dump, 'rb').read()
     vbf = open(a.vbf, 'rb').read()
-    drv = V.build_driver_vbf(_dummy_driver()) if a.dummy_driver else open(a.driver_vbf, 'rb').read()
+    drv = V.build_driver_vbf(_dummy_driver(), test_only=True) if a.dummy_driver else open(a.driver_vbf, 'rb').read()
     m = boot_model.BootModel(dump)
     m.advance(0.5)                 # ECU powered and in the application
-    f = EpsFlasher(m, frames=not a.no_frames)
-    p = f.flash(vbf, drv, src, dump, allow_resume=a.resume)
+    f = EpsFlasher(m, frames=not a.no_frames, allow_test_driver=a.dummy_driver)
+    p = f.flash(vbf, drv, src, dump, allow_resume=a.resume,
+                guard_driver_vbf=open(a.guard_driver_vbf, 'rb').read() if a.guard_driver_vbf else None)
     m.sleep(3.0)
     f.check_after(p.tgt_pn)
     ok = bytes(m.flash) == p.tgt

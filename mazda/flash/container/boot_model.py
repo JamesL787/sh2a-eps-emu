@@ -24,8 +24,22 @@ with the real boot code in the emulator were aligned to it (integration/uds/RESU
 34 gets NRC 0x70; FF01 needs the driver initialised; erase time 0.6 s per 64 KB; page write 1.5 ms.
 
 Fault injection: set `kill = fn(req: bytes, index: int) -> None | 'before' | 'mid' | 'mid_writ' | 'after'`.
-The model then loses power at that point of that request ('mid' = half the erase / half the pages done,
-'mid_writ' = during FF00, data-flash flag block erased but "Writ" not yet programmed).
+The model then loses power at that point of that request ('mid' = an interrupted erase / half the pages done,
+'mid_writ' = during FF00's "Writ" step: after the flag-block erase if 0x6008 was not blank, else during the Writ
+program, which leaves a partly programmed word that is neither blank nor "Writ").
+An interrupted code-flash erase (FF00 'mid', or the guard driver's init erase 'mid') leaves the bytes chosen by
+`partial(addr, old_block_bytes) -> new_block_bytes`; the default erases the first half of the block. Real cells are
+not all-or-nothing: tests use patterns that keep any subset, the validity word 0x5FFFE included.
+
+Data flash (review M1, boot 0x2014 / 0x21F8 / 0x17AC / 0x2102 [read]): only the flag block 0x6000-0x67FF is
+modelled, as the two 8-byte words the boot looks at: df6000 (None = blank, 0xAA551002 = the application's
+reprogramming request) and df6008 (None = blank, b'Writ\0\0\0\0', or anything else). At start-up a non-blank
+0x6000 makes the boot erase the whole block; app_valid_check treats only an exact "Writ" as invalid. FF00 blank-
+checks 0x6008: blank -> program Writ; not blank -> erase the block (Writ-less window), then program Writ.
+
+Driver: the role of the downloaded blob comes from its sha256 (eps_vbf.DRIVER_ALLOW): 'guard' erases 0x50000 at
+`31 01 0301` (0.45 s, interruptible by kill 'mid' on the 0301 request); 'diag:K' initialises but refuses every
+erase/write (NRC 0x72; the boot has set Writ first, as on the real boot); anything else behaves as production.
 """
 import heapq
 import itertools
@@ -57,12 +71,29 @@ class Nrc(Exception):
         self.nrc = nrc
 
 
+WRIT = b'Writ\0\0\0\0'
+REQ = 0xAA551002
+
+
 class BootModel(Transport):
+    hardware = False
+
     def __init__(self, image, *, writ=False, reprog=False, powered=True, app_alive=True, app_conditions_ok=True,
-                 erase_s=0.6, page_s=0.0015, fcu_start_s=0.004, window_ticks=21, s3_s=5.0, seed=None):
+                 erase_s=0.6, page_s=0.0015, fcu_start_s=0.004, window_ticks=21, s3_s=5.0, seed=None, df6008=None):
         self.flash = bytearray(image)
         self.secrets = image_secrets.ImageSecrets(bytes(image))   # this unit's boot key and byte cipher
-        self.writ, self.reprog = writ, reprog
+        self.df6000 = REQ if reprog else None
+        self.df6008 = df6008
+        if writ:
+            self.df6008 = WRIT
+        self.partial = None
+        self.device = 'R5F72A07'        # product-MAT device name (PIM variants)
+        self.erased_session = set()     # blocks FF00'd (or guard-erased) since the last reset / 10 02
+        self.program_without_erase = [] # 36 to a block not erased in the same session (must stay empty)
+        self.pe_cycles = {}             # erase count per block (manual p.1109: 100 guaranteed)
+        self.init_fails_at = None       # test hook: driver init fails at this stage (1..7 diag, 8 = full init)
+        self.driver_len = 0
+        self.driver_role = None
         self.app_alive, self.app_conditions_ok = app_alive, app_conditions_ok
         self.erase_s, self.page_s, self.fcu_start_s = erase_s, page_s, fcu_start_s
         self.window_ticks, self.s3_s = window_ticks, s3_s
@@ -81,6 +112,28 @@ class BootModel(Transport):
         self._clear_volatile()
         if powered:
             self.power_on()
+
+    # ---- data flash flag block ------------------------------------------------------------------
+    @property
+    def writ(self):
+        return self.df6008 == WRIT
+
+    @writ.setter
+    def writ(self, v):
+        self.df6008 = WRIT if v else None
+
+    @property
+    def reprog(self):
+        return self.df6000 == REQ
+
+    def _flag_erase(self):
+        self.df6000 = self.df6008 = None
+
+    def _erase_partial(self, a, n):
+        old = bytes(self.flash[a:a + n])
+        new = self.partial(a, old) if self.partial else b'\xFF' * (n // 2) + old[n // 2:]
+        assert len(new) == n
+        self.flash[a:a + n] = new
 
     # ---- Transport ------------------------------------------------------------------------------
     def now(self):
@@ -134,6 +187,8 @@ class BootModel(Transport):
         self.sec, self.seed = 0, None
         self.driver_ram = bytearray(V.DRIVER_MAX)
         self.driver_ready = False
+        self.driver_len = 0
+        self.driver_role = None
         self.dl_mode = 1
         self.seg_count = 0
         self.xfer = None
@@ -170,8 +225,11 @@ class BootModel(Transport):
         return (not self.writ) and lo == V.VALID_WORD and hi in (0xFFFF - V.VALID_WORD, V.VALID_WORD)
 
     def _boot_start(self):
-        if self.reprog:
-            self.reprog = False
+        self.erased_session = set()
+        req = self.df6000 is not None and self.df6000 == REQ
+        if self.df6000 is not None:
+            self._flag_erase()                          # boot 0x2014: non-blank 0x6000 -> erase the flag block
+        if req:
             self.state, self.session, self.dl_mode = 'boot', 2, 1
             self._note('boot: reprogramming request -> programming session')
             self._respond(bytes([0x50, 0x02, 0x00, 0x19, 0x01, 0xF4]))
@@ -350,7 +408,7 @@ class BootModel(Transport):
                     raise Nrc(0x22)
 
                 def handover():
-                    self.reprog = True
+                    self.df6000 = REQ
                     self._note('app: wrote 0xAA551002, reset')
                     self._reset()
                 return None, 0, False, handover
@@ -385,6 +443,8 @@ class BootModel(Transport):
             self.sec, self.seed = 0, None
             self.driver_ready = False
             self.driver_ram = bytearray(V.DRIVER_MAX)
+            self.driver_len, self.driver_role = 0, None
+            self.erased_session = set()
             self.dl_mode, self.seg_count, self.xfer, self.session = 1, 0, None, 2
             return bytes([0x50, 0x02, 0x00, 0x19, 0x01, 0xF4]), 0, False, None
         raise Nrc(0x12)
@@ -472,7 +532,26 @@ class BootModel(Transport):
             r = self.driver_ram
             if (r[0], r[2], r[3]) != (0x01, 0x50, 0x22):
                 raise Nrc(0x22)
-            self.driver_ready, self.dl_mode = True, 2
+            role = V.driver_role(bytes(r[:self.driver_len]), test_only=True)
+            if role.startswith('diag:pim'):             # product-MAT device name check
+                if self.device != 'R5F72A0' + role[-1]:
+                    raise Nrc(0x22)
+                stage = 3
+            else:
+                stage = int(role[5:]) if role.startswith('diag:') else 8
+            if self.init_fails_at is not None and stage >= self.init_fails_at:
+                raise Nrc(0x22)                         # driver init returned an error (code stays in driver RAM)
+            if role == 'guard':                         # init erases 0x50000 (no data-flash access)
+                if k == 'mid':
+                    self._erase_partial(0x50000, 0x10000)
+                    return None, 0, False, None         # power is cut by the caller
+                self._erase(0x50000, 0x10000)
+                self.erased_session.add(0x50000)
+                self.pe_cycles[0x50000] = self.pe_cycles.get(0x50000, 0) + 1
+                self._note('guard driver init: 0x50000 erased')
+                self.driver_ready, self.dl_mode, self.driver_role = True, 2, role
+                return b'\x71\x01\x03\x01\x10', 0.45, True, None
+            self.driver_ready, self.dl_mode, self.driver_role = True, 2, role
             return b'\x71\x01\x03\x01\x10', 0, False, None
         if rid in (0xFF00, 0xFF01):
             if len(req) != 12:
@@ -480,21 +559,30 @@ class BootModel(Transport):
             if not self.driver_ready:
                 raise Nrc(0x22)
             a, n = struct.unpack('>II', req[4:12])
-            if rid == 0xFF00 and k != 'mid_writ':
-                self.writ = True                       # real boot programs "Writ" before the range check [tested]
+            if rid == 0xFF00:
+                # boot 0x21F8, before the range check [tested on the real boot]: blank-check 0x6008 (0x17AC);
+                # not blank -> erase the flag block (no Writ from here) -> program Writ (0x18F4)
+                window = self.df6008 is not None
+                if window:
+                    self._flag_erase()
+                    self.windows = getattr(self, 'windows', 0) + 1
+                if k == 'mid_writ':
+                    if not window:
+                        self.df6008 = b'Wr\xff\xff\xff\xff\xff\xff'    # Writ program cut: neither blank nor Writ
+                    return None, 0, False, None
+                self.df6008 = WRIT
             if not self._range_ok(a, n):
                 raise Nrc(0x31)
             if rid == 0xFF01:
                 c = self._crc_flash(a, n)
                 return b'\x71\x01\xFF\x01\x10' + struct.pack('>H', c), 0.02 + n / 0x10000 * 0.83, True, None
-            # FF00: flag block erase, "Writ" program, then the code-flash erase
-            self.writ = False
-            if k == 'mid_writ':
-                return None, 0, False, None
-            self.writ = True
+            if self.driver_role and self.driver_role.startswith('diag'):
+                raise Nrc(0x72)                         # diagnostic driver: policy window empty
             self._note('Writ set; erase 0x%05X+0x%X' % (a, n))
+            self.erased_session.add(a)
+            self.pe_cycles[a] = self.pe_cycles.get(a, 0) + 1
             if k == 'mid':
-                self._erase(a, n // 2)
+                self._erase_partial(a, n)
             else:
                 self._erase(a, n)
             return b'\x71\x01\xFF\x00\x10', 0.03 + max(0.05, self.erase_s * n / 0x10000), True, None
@@ -502,7 +590,7 @@ class BootModel(Transport):
             if len(req) != 4:
                 raise Nrc(0x13)
             if self.seg_count >= 2:
-                self.writ = False
+                self._flag_erase()
                 self._note('Writ cleared')
             return b'\x71\x01\x03\x04\x10' + (b'\x02' if self.app_valid() else b'\x01'), 0.072, True, None
         raise Nrc(0x31)
@@ -525,6 +613,8 @@ class BootModel(Transport):
         if self.seg_count >= 8:
             raise Nrc(0x31)                            # real KJ01 boot [tested in sh2a-eps-emu]
         self.seg_count += 1
+        if self.dl_mode == 1:
+            self.driver_len = n
         self.xfer = {'start': a, 'len': n, 'addr': a, 'rem': n, 'exp': 1, 'prev': None, 'rep': 0,
                      'ram': self.dl_mode == 1}
         return b'\x74\x20\x04\x02', 0, False, None
@@ -556,6 +646,11 @@ class BootModel(Transport):
         else:
             if a % 0x100:
                 raise Nrc(0x72)
+            if self.driver_role and (self.driver_role.startswith('diag') or self.driver_role == 'guard'):
+                raise Nrc(0x72)                         # no write in diagnostic / guard variants
+            blk = V.MEM_TABLE[V.table_index(a)][0]
+            if blk not in self.erased_session:          # manual p.981: never program twice; a blank read cannot
+                self.program_without_erase.append(a)    #   tell a cut program from an erased page
             plain = V.to_flash_form(a, data, self.secrets)
             pad = (-(a + len(plain))) % 0x100
             plain += b'\xFF' * pad

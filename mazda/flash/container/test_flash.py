@@ -49,9 +49,22 @@ def patched(stock):
     return open(p, 'rb').read() if p else synth.make_target(stock)
 
 
+DRIVER_DIR = os.path.join(HERE, '..', 'driver')
+
+
+def driver_bin(name):
+    return open(os.path.join(DRIVER_DIR, name + '.bin'), 'rb').read()
+
+
 @pytest.fixture(scope='session')
 def drv_vbf():
-    return V.build_driver_vbf(F._dummy_driver())
+    """The allow-listed production driver (../driver/flashdrv.bin). The model emulates it by role."""
+    return V.build_driver_vbf(driver_bin('flashdrv'))
+
+
+@pytest.fixture(scope='session')
+def guard_vbf():
+    return V.build_driver_vbf(driver_bin('flashdrv_guard'))
 
 
 @pytest.fixture(scope='session')
@@ -71,7 +84,8 @@ def model(img, **kw):
 
 
 def flasher(m):
-    return F.EpsFlasher(m, log_sink=None)
+    img = getattr(m, 'flash', None)                                 # key from the unit's own boot block
+    return F.EpsFlasher(m, log_sink=None, image=bytes(img) if img is not None else None)
 
 
 def with_changes(img, changes):
@@ -159,7 +173,7 @@ def test_builder_refusals(stock, patched):
     with pytest.raises(V.BuildError, match='header'):
         V.build_driver_vbf(b'\x02\x00\x50\x22' + bytes(0x40))
     with pytest.raises(V.BuildError, match='size'):
-        V.build_driver_vbf(F._dummy_driver() + bytes(0x800))
+        V.build_driver_vbf(F._dummy_driver() + bytes(0x800), test_only=True)
 
 
 def test_plan_refuses_block_outside_table(stock, drv_vbf):
@@ -426,6 +440,7 @@ def test_seg_limit(stock):
     f.uds.request(b'\x31\x01\x03\x01\x00\x00\x00\x00')
     for a, b in V.MEM_TABLE[:7]:
         f.uds.request(b'\x31\x01\xFF\x00' + struct.pack('>II', a, b - a))
+        f.erased_session.add(a)                                   # raw FF00 above, bypassing f.ff00()
         f.download(a, V.to_file_form(a, stock[a:b]), V.crc16(V.to_file_form(a, stock[a:b])), hex(a))
     with pytest.raises(F.NegativeResponse) as e:                  # 9th 34 of the session
         f.uds.request(b'\x34\x00\x44' + struct.pack('>II', 0x40000, 0x10000))
@@ -438,7 +453,7 @@ def test_recovery_window_with_crashed_app(stock, patched, patch_vbf, drv_vbf):
     m.schedule_power_on(1.0)
     assert F.recover(m, timeout_s=5.0, log_sink=None)
     assert m.state == 'boot' and m.session == 2
-    flasher(m).flash(patch_vbf, drv_vbf, stock, stock, allow_resume=True)
+    flasher(m).flash(patch_vbf, drv_vbf, stock, stock, allow_resume=True, recovered=True)
     assert bytes(m.flash) == patched
 
 
@@ -473,7 +488,7 @@ def _sample(seen):
     return out
 
 
-def test_interruption_sweep(stock, patched, patch_vbf, drv_vbf):
+def test_interruption_sweep(stock, patched, patch_vbf, drv_vbf, guard_vbf):
     """Power loss at every step of stock -> patched: after power-up the ECU either runs an image that is
     byte-identical to the source or the target, or it stays in boot; and a resumed flash always ends
     at the target."""
@@ -500,8 +515,9 @@ def test_interruption_sweep(stock, patched, patch_vbf, drv_vbf):
                 assert m.state == 'boot'
             if content == 'target' and valid:
                 continue
-            flasher(m).flash(patch_vbf, drv_vbf, stock, stock, allow_resume=not valid)
+            flasher(m).flash(patch_vbf, drv_vbf, stock, stock, allow_resume=not valid, guard_driver_vbf=guard_vbf)
             assert bytes(m.flash) == patched
+            assert not m.program_without_erase, (idx, ph)      # manual review G6: re-erased before any rewrite
     # the Writ-less window inside a later FF00 is covered by the erased guard block
     assert any(r[2] == 'mid_writ' and not r[3] and not r[4] and r[5] == 'mixed' for r in rows)
     with open(os.path.join(os.environ.get('SWEEP_OUT', os.devnull)), 'w') as fh:
