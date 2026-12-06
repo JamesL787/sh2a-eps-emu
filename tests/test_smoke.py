@@ -395,6 +395,42 @@ def test_mazda_sensor_smoothing_keeps_the_signal():
     assert max(abs(v - true(t)) for t, v in out) < 0.15           # no lag, the hole is not smoothed across
 
 
+def test_mazda_plant_frames_and_column():
+    import mazda_plant
+    # 0x082 frames captured on a CX-5 (angle -8.2 deg, counters 8 and 9): rebuilding them keeps the checksum
+    for hexframe in ("00007c5c8b8400da", "00007c5a8b9400db"):
+        data = bytes.fromhex(hexframe)
+        angle = int.from_bytes(data[2:4], "big") * 0.05 - 1600
+        assert mazda_plant.steer_082(data, angle) == data
+    moved = mazda_plant.steer_082(bytes.fromhex("00007c5c8b8400da"), 12.5)
+    assert abs(int.from_bytes(moved[2:4], "big") * 0.05 - 1600 - 12.5) < 1e-9 and moved[5:] == bytes.fromhex("8400da")
+    W = (moved[2] << 7) | (moved[3] >> 1)
+    assert moved[4] == ~(((W >> 8) & 0x7F) + (W & 0xFF) + (moved[5] >> 4)) & 0xFF
+
+    def lkas_checksum(d):                                         # mazda/README.md, EPS checksum of 0x243
+        W = ((d[3] & 0x3F) << 6) | (d[4] >> 2); ang = ((d[4] & 3) << 10) | (d[5] << 2) | (d[6] >> 6)
+        return ~((d[0] >> 4) + (d[0] & 0xF) + d[1] + d[2] + (((d[3] >> 6) & 3) << 4) + W + ((W >> 8) & 0xF)
+                 + (ang >> 6) + (((ang & 0x3F) << 2) | ((d[6] >> 4) & 3))) & 0xFF
+    frame = bytearray([0x3A, 0x2C, 0, 0x60, 0x02, 0, 0, 0]); frame[7] = lkas_checksum(frame)
+    for req in (0, 300, -700):
+        out = mazda_plant.lkas_243(bytes(frame), req)
+        assert (((out[0] & 0xF) << 8) | out[1]) - 0x800 == req and out[0] >> 4 == 3
+        assert out[7] == lkas_checksum(out)
+    assert replay.parse_lkas_request("25:300,40:0") == [(25.0, 300), (40.0, 0)]
+    assert [replay.lkas_request_at([(25.0, 300), (40.0, 0)], t) for t in (10, 30, 50)] == [0, 300, 0]
+
+    # Column alone, no firmware, standing still: a constant hand torque twists the torsion bar (the undamped hand
+    # wheel rings around it) and the torque sensor reads it with the log's sign (positive count = towards positive
+    # angle).
+    machine = periph.CMachine(sh2a.CPU(), spi_master=True)
+    plant = mazda_plant.ColumnPlant(machine, machine.cpu, replay.TimeMap(0, 0), replay.F, 0.0, driver="off")
+    plant.driver_torque = lambda t: 0.5
+    now = int(3.0 * replay.F)
+    assert plant.ad0(5, now) > 0x8000 > plant.ad0(3, now)
+    assert 0 < plant.T_tb < 1.0 and plant.th_h > plant.th_p > 0 and plant.sas_deg() > 0
+    assert plant.ad0(5, now) + plant.ad0(3, now) == 0x10000 and len(plant.trace) > 100
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)

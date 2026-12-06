@@ -155,6 +155,9 @@ class MotorDrive:
                 self.vbus = raw
                 periph._L.pm_adc_live(self.m._p, 1, 16, raw)
         s = self.sens
+        if hasattr(s, "push_motor"):        # mazda_plant.ColumnPlant: the rotor follows the simulated column
+            s.push_motor(now)
+            return
         if s is None or s.angle is None:
             self.m.motor.set_push(now, 0.0, 0.0, 0.0, 0.0)
             return

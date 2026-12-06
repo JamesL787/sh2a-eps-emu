@@ -361,7 +361,53 @@ def make_parser():
     ap.add_argument("--supply-model", action="store_true",
                     help="CURRENT (opt-in): power-up supply profile on AD1DR4/AD1DR16 + SBI0 partner switch-B echo; see SUPPLY_MODEL")
     ap.add_argument("--no-motor", action="store_true", help="CURRENT: disable the motor phase-current model (pre-CURRENT behaviour)")
+    ap.add_argument("--plant", action="store_true",
+                    help="mazda-cx5: close the loop through mazda_plant.ColumnPlant (torque sensor, resolver and 0x082 from a "
+                         "steering column) instead of the logged 0x240 torque and 0x086 angle")
+    ap.add_argument("--driver", choices=("hold", "off", "steps", "log"), default="hold", help="mazda-cx5 --plant: driver model")
+    ap.add_argument("--release", type=float, help="mazda-cx5 --plant --driver log: log time (s) the driver lets go")
+    ap.add_argument("--plant-input", choices=("current", "command"), default="current",
+                    help="mazda-cx5 --plant: motor torque from the PMSM model's q current or from the firmware's command word")
+    ap.add_argument("--lkas-request", metavar="SPEC",
+                    help="mazda-cx5: rewrite 0x243 LKAS_REQUEST (checksum kept valid): 'zero', or T:REQ[,T:REQ...] "
+                         "piecewise constant from log time T (counts; 0 before the first T)")
     return ap
+
+
+def parse_lkas_request(spec):
+    if spec == "zero": return [(0.0, 0)]
+    return sorted((float(t), int(r)) for t, r in (x.split(":") for x in spec.split(",")))
+
+
+def lkas_request_at(steps, log_time):
+    req = 0
+    for t, r in steps:
+        if log_time >= t: req = r
+    return req
+
+
+def mazda_speed_series(d):
+    """ENGINE_DATA 0x202 SPEED (km/h) over log time."""
+    samples = [(t, int.from_bytes(data[2:4], "big") * 0.01) for t, addr, data, src in _mazda_log_frames(d)
+               if src == 0 and addr == 0x202 and len(data) == 8]
+    return sensors.Series(*zip(*sorted(samples))) if samples else 0.0
+
+
+class PlantFeeder:
+    """--plant: injects the replay frames a step ahead of the CPU, with each 0x082 rebuilt from the plant's hand angle."""
+    LEAD = 1e-3
+    def __init__(self, can, frames, plant):
+        import mazda_plant
+        self.can, self.frames, self.plant, self.k = can, frames, plant, 0
+        self.steer = mazda_plant.steer_082
+    def feed(self, until):
+        end = until + int(self.LEAD * F); out = []
+        while self.k < len(self.frames) and self.frames[self.k][0] < end:
+            f = self.frames[self.k]; self.k += 1
+            if f[1] == 0x082 and len(f[4]) == 8:
+                f = (f[0], f[1], f[2], f[3], self.steer(f[4], self.plant.sas_deg()), "plant")
+            out.append(f)
+        if out: self.can.inject_rx(out)
 
 
 def setup_mazda(a, stops):
@@ -377,6 +423,11 @@ def setup_mazda(a, stops):
             print(f"capture hole {a.tmap.log(lo):.2f}..{a.tmap.log(hi):.2f} s (log time): bridged with {n} repeated frames", flush=True)
     if not a.frames:
         raise ValueError("no bus-0 replay frames in the requested time window")
+    if getattr(a, "lkas_request", None):
+        import mazda_plant
+        steps = parse_lkas_request(a.lkas_request)
+        a.frames = [(f[0], f[1], f[2], f[3], mazda_plant.lkas_243(f[4], lkas_request_at(steps, a.tmap.log(f[0] / F))), f[5])
+                    if f[1] == 0x243 and len(f[4]) == 8 else f for f in a.frames]
     if a.eeprom:
         periph.EEPROM_IMAGE = open(os.path.expanduser(a.eeprom), "rb").read(); periph.EEPROM_ERASED_READ = 0xFF
     motor_on = periph.MOTOR_ON
@@ -386,13 +437,22 @@ def setup_mazda(a, stops):
     finally:
         periph.MOTOR_ON = motor_on
     sens = None
-    if not a.no_sensors:
+    plant = getattr(a, "plant", False)
+    if plant:
+        import mazda_plant
+        # The plant's zero is straight ahead: 0x082 carries the hand angle itself (the firmware's return control
+        # works on it, so a logged offset would be a standing return torque against the plant's aligning torque).
+        sens = mazda_plant.ColumnPlant(b.m, b.cpu, a.tmap, F, mazda_speed_series(d), driver=a.driver,
+                                       source=a.plant_input, motor=b.m.motor if a.plant_input == "current" else None,
+                                       driver_log=mazda_sensor_series(d)[1] if a.driver == "log" else None,
+                                       release=a.release)
+    elif not a.no_sensors:
         angle, torque = mazda_sensor_series(d, smooth=not a.raw_sensors)
         angle = None if a.no_resolver else angle
         torque = None if a.no_torque else torque
         if angle is not None or torque is not None:
             sens = sensors.MazdaSensors(b.m, a.tmap, F, angle, torque, ke=a.ke)
-    echo_torque = sens is not None and sens.torque is not None and not a.no_spi_torque
+    echo_torque = sens is not None and (plant or sens.torque is not None) and not a.no_spi_torque
     if a.no_companion:
         setup_mazda_sbi0(b.m, sens, echo_torque=echo_torque, fix_checksum=not a.no_spi_cksum_fix)
     else:
@@ -411,7 +471,10 @@ def setup_mazda(a, stops):
     can = b.m.can[0]
     tx = []
     can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))
-    can.inject_rx(a.frames)
+    if plant:
+        a.feeder = PlantFeeder(can, a.frames, sens)
+    else:
+        can.inject_rx(a.frames)
     a.standin = a.timing_info = None
     a.timing = "logged"
     return b, b.m, can, tx, sens, d
@@ -533,6 +596,17 @@ def setup(a, stops=()):
     return b, m, can, tx, sens, d
 
 
+def mazda_plant_words():
+    import mazda_plant
+    return mazda_plant.TRACE_WORDS
+
+
+def plant_word(cpu, word):
+    name, addr, size, signed = word
+    v = cpu.read(addr, size)
+    return v - (1 << 8 * size) if signed and v >> (8 * size - 1) else v
+
+
 def main():
     parser = make_parser()
     a = parser.parse_args()
@@ -561,9 +635,20 @@ def main():
         return True
     end = int((a.boot + a.dur) * F)
     t_wall = time.time()
+    feeder = getattr(a, "feeder", None)
+    trace = []
     while m.now() < end:
         nxt = min(end, m.now() + int(a.chunk * F))
-        r = b.run(10**12, nxt, on_stop=on_stop)
+        if feeder is None:
+            r = b.run(10**12, nxt, on_stop=on_stop)
+        else:
+            # --plant: 10 ms steps, so each 0x082 carries the hand angle of its own step
+            while m.now() < nxt:
+                stp = min(nxt, m.now() + int(0.01 * F))
+                feeder.feed(stp)
+                r = b.run(10**12, stp, on_stop=on_stop)
+                if r != "virtual-time budget reached": break
+                trace.append((m.now() / F,) + tuple(plant_word(b.cpu, w) for w in mazda_plant_words()))
         if r != "virtual-time budget reached":
             print("STOP:", r); break
         el = time.time() - t_wall
@@ -579,6 +664,11 @@ def main():
            "rx_dropped": dict(can.rx_dropped), "irq": dict(m.intc.accepted), "wall": time.time() - t_wall,
            "t_end": m.now(), "sensor_info": sens.info() if sens else None, "notes": m.notes[-50:],
            "ram": bytes(b.cpu.read(0xFFF80000 + i, 1) for i in range(0x10000))}
+    if feeder is not None:
+        res["plant_words"] = ("t",) + tuple(w[0] for w in mazda_plant_words())
+        res["plant_fw"] = trace
+        res["plant_cols"] = ("t", "kph", "hand_deg", "column_deg", "column_dps", "torsion_nm", "driver_nm", "motor_nm")
+        res["plant_trace"] = sens.trace
     out = a.out or paths.out("replay_out", f"{os.path.basename(a.seg)[:-4]}_s{a.start:g}_d{a.dur:g}.pkl")
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     pickle.dump(res, open(out, "wb"))

@@ -39,6 +39,8 @@ A collection image whose loader areas are erased gets them from a donor image of
 | `sh2a_emu/boot.py`, `replay.py`, `timing.py`, `sensors.py` | boot runner; log replay with torque/resolver sensor drivers and frame timing |
 | `sh2a_emu/plant.py`, `plant2.py`, `tjb_plant.py`, `tjb_power.py`, `family_current.py` | steering plant, THR-family plant and power-stage models, motor-current models |
 | `sh2a_emu/family.py` | per-car image assembly, keyed EEPROM, THR bench |
+| `sh2a_emu/mazda_companion.py`, `mazda_power.py`, `mazda_plant.py`, `mazda_compare.py` | 2025 Mazda CX-5: companion IC, power stage and motor, closed-loop column, replay comparison |
+| `mazda/` | Mazda3 application (G0H7W21A) harness on the Python backend, see `mazda/README.md` |
 | `sh2a_emu/rlog_extract.py` | turn openpilot rlogs into the replay-log pickle (needs an openpilot checkout, `OPENPILOT_DIR`) |
 | `tools/boot_probe.py`, `stress_run.py` | boot-only probe per car; chip-level stress run |
 | `tests/test_smoke.py` | smoke test, **no firmware needed** |
@@ -157,6 +159,26 @@ detector (`0x4A860`) band-passes the driver torque against 3..15 internal counts
 (25.6), and the 12 ms log aliases road vibration the EPS filters at full rate, so the log does not carry what it
 needs. The companion IC's own fault reactions are not modelled, nor are the relay and discharge time constants
 (neither moves PIG in a replay). A 60 s replay takes about 90 s.
+
+### 2025 Mazda CX-5 closed loop (`--plant`)
+
+`--plant` replaces the logged torque and angle with a steering column (`mazda_plant.py`, the mechanics of
+`mazda/mz_plant.py`): the torque sensor reads the torsion bar, the resolver reads the column, `0x082` carries the
+hand-wheel angle, and the motor torque comes from the PMSM model's q current (`--plant-input command` uses the
+firmware's assist + LKAS word `0xFFF850DE` instead). Everything else (speed, camera frames, the other ECUs) is the
+log. Driver models: `--driver hold`, `off`, `steps` (torque steps of 1, 2 and 3 Nm both ways), `log` (the logged
+torque as hand torque, `--release T` lets go at log time T). `--lkas-request zero` or `T:REQ,...` rewrites the
+`0x243` request with a valid checksum.
+
+```bash
+python3 sh2a_emu/replay.py cx5.pkl --target mazda-cx5 --img cx5_flash.bin --sram-init cx5_sram.bin \
+    --eeprom cx5_dataflash.bin --start 0 --dur 60 --plant --driver steps --lkas-request zero --out steps.pkl
+```
+
+The output pickle adds `plant_trace` (4 ms: speed, hand and column angle, torsion, driver and motor torque) and
+`plant_fw` (10 ms: LKAS state, hands-off flag and counters, driver torque, assist, assist + LKAS, LKAS torque).
+The mechanical and driver parameters are placeholders (`PLANT_<NAME>` overrides them), and one `0x240` count is
+taken as 0.1 Nm. Runs at about a quarter of real time.
 
 ### Replay logs
 Pickle produced by `rlog_extract.py`: a dict with `can0`, `sendcan0`, `bus`, `carState`, ... lists (see its docstring).
