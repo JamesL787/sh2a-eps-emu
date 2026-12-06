@@ -3,7 +3,8 @@
 synthetic_image(): 0x60000 bytes that pass every check the flash tools make (CRC-32s, sum, validity words, F188
 revision immediate) with a boot block of our own SH-2 code (assembled with driver/sh2asm.py): a level 01 key routine
 with the same shape as the KJ01 one and a made-up secret, two in-place byte routines that are each other's inverse
-(a made-up substitution), and decoys. The application area is pseudo-random bytes. It runs nowhere; it only feeds the
+(a made-up substitution), and decoys. The application area is pseudo-random bytes, apart from a stand-in for the
+application's CCP key routine (same formula, made-up constant). It runs nowhere; it only feeds the
 offline tools and their tests.
 
 make_target(img): a copy of img with the F188 revision letter set to 'Z' and the spare word 0x1FFE8 changed, checksums
@@ -148,6 +149,53 @@ decoy:  mov.b   @r4, r0
 """
 
 
+SYN_CCP_CONST = 0x3C                                    # made up for the stand-in CCP key routine
+
+CCP_SRC = """
+        .org    0x377EA
+ccpk:   mov.l   lseed, r1
+        mov.b   @r1+, r0
+        not     r0, r0
+        extu.b  r0, r2
+        mov.b   @r1+, r0
+        not     r0, r0
+        extu.b  r0, r0
+        add     r0, r2
+        mov.b   @r1+, r0
+        extu.b  r0, r0
+        add     r0, r2
+        mov.b   @r1+, r0
+        extu.b  r0, r0
+        add     r0, r2
+        add     #%d, r2
+        not     r2, r2
+        extu.w  r2, r2
+        mov.l   lkey, r1
+        mov     r2, r0
+        shlr8   r0
+        extu.b  r0, r3
+        mov.b   r0, @(0,r1)
+        mov     r2, r0
+        mov.b   r0, @(1,r1)
+        extu.b  r0, r0
+        add     r3, r0
+        mov.b   r0, @(3,r1)
+        shlr8   r0
+        mov.b   r0, @(2,r1)
+        rts
+        nop
+        .space  %d
+lseed:  .long   0xFFF8B0F0
+lkey:   .long   0xFFF8A910
+"""
+
+
+def synthetic_ccp(img):
+  a = Assembler()
+  blob = a.assemble(CCP_SRC % (SYN_CCP_CONST, 0x37878 - 0x37828))     # literals where the KSD5 app has them
+  img[a.org:a.org + len(blob)] = blob
+
+
 def synthetic_boot(img):
   def put(src):
     a = Assembler()
@@ -162,14 +210,19 @@ def synthetic_image(seed=0x5EED):
   rng = random.Random(seed)
   img = bytearray(b'\xff' * 0x8000) + bytearray(rng.getrandbits(8) for _ in range(0x58000))
   synthetic_boot(img)
+  synthetic_ccp(img)
   img[0x1FFE0:0x20000] = b'\xff' * 0x20            # CRC words and spare area as in the real layout
+  img[0x5FF00:0x60000] = b'\xff' * 0x100           # blank tail before the sum and validity words, as in the real layout
   img[PN_AT - 1:PN_AT + 1] = bytes([0xE0, ord('C')])
   return fc.fix(bytes(img))
 
 
-def make_target(img, letter='Z', spare=0x5A5A):
+def make_target(img, letter='Z', spare=0x5A5A, spare_at=SPARE_AT, extra=None):
+  """extra: {addr: byte} further changes (callers that only feed models)."""
   b = bytearray(img)
   assert b[PN_AT - 1] == 0xE0, 'F188 revision immediate not where the KSD5 app has it'
   b[PN_AT] = ord(letter)
-  b[SPARE_AT:SPARE_AT + 2] = spare.to_bytes(2, 'big')
+  b[spare_at:spare_at + 2] = spare.to_bytes(2, 'big')
+  for a, v in (extra or {}).items():
+    b[a] = v
   return fc.fix(bytes(b))

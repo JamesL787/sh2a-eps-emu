@@ -20,3 +20,5 @@ __pycache__/
 *.dylib
 *.so
 mazda/flash/integration/*/work/
+mazda/flash/integration/*/*.json
+mazda/flash/integration/*/*.out

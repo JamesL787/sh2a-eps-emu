@@ -63,6 +63,24 @@ def test_synthetic_image_rejects_broken_routines():
     raise AssertionError('missing key routine accepted')
 
 
+def test_synthetic_ccp_key():
+  img = synthetic_image()
+  assert S.find_ccp_key_const(img) == synth.SYN_CCP_CONST
+  k = S.CcpKey(img)
+  assert k(b'\x01\x02\x03\x04') == S.ccp_key_formula(b'\x01\x02\x03\x04', synth.SYN_CCP_CONST)
+  bad = bytearray(img)
+  bad[0x377EA + 29] ^= 0x01                          # the add #imm: a different constant still fits the formula
+  assert S.find_ccp_key_const(bytes(bad)) != synth.SYN_CCP_CONST
+  bad = bytearray(img)
+  bad[0x37878:0x3787C] = b'\x00\x00\x10\x00'          # seed literal no longer a RAM address
+  try:
+    S.CcpKey(bytes(bad))
+  except S.SecretsError:
+    pass
+  else:
+    raise AssertionError('broken CCP routine accepted')
+
+
 def test_your_image():
   """With SH2A_IMAGE: the key routine and the byte routines of your boot block validate (KJ01: 0x5286, 0xA00/0xA34)."""
   img = inputs.read('SH2A_IMAGE', inputs.IMAGE_WHAT, test=True)
@@ -70,6 +88,8 @@ def test_your_image():
   assert sorted(s.dec(b) for b in range(256)) == list(range(256))
   if img[0x8A0:0x8A8] in (b'G0H7W11C', b'G0H7W11B'):     # KJ01 boot
     assert s.key_entry == 0x5286 and (s.dec_entry, s.enc_entry) == (0xA00, 0xA34), repr(s)
+  if img[0x37F16:0x37F18] in (b'\xe0C', b'\xe0Z'):        # KSD5-3210X app: its CCP key routine fits the formula
+    assert len(S.CcpKey(img)(b'\x01\x02\x03\x04')) == 4
 
 
 if __name__ == '__main__':

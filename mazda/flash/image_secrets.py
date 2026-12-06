@@ -205,6 +205,70 @@ def find_cipher(img, core=None):
   return cands[dec], cands[enc], (dec, enc)
 
 
+# ------------------------------------------------------------------------------ CCP application key
+# The KSD5 application answers CCP UNLOCK with a key from a small routine (entry below; seed and key buffers through
+# the two literals after it). Its shape: t = ~s0 + ~s1 + s2 + s3 + C (bytes), n = ~t & 0xFFFF,
+# key = n >> 8, n & 0xFF, (k0 + k1) >> 8, (k0 + k1) & 0xFF. C is application data and is not stored here: it is
+# solved from the routine's output on the image and the whole formula is then checked against the routine.
+CCP_KEY_ENTRY, CCP_SEED_LIT, CCP_KEY_LIT = 0x377EA, 0x37878, 0x3787C     # KSD5-3210X-C-00
+
+
+def ccp_key_formula(seed, const):
+  s0, s1, s2, s3 = seed
+  t = ((~s0) & 0xFF) + ((~s1) & 0xFF) + s2 + s3 + const
+  n = (~t) & 0xFFFF
+  k0, k1 = n >> 8, n & 0xFF
+  return bytes([k0, k1, ((k0 + k1) >> 8) & 0xFF, (k0 + k1) & 0xFF])
+
+
+def find_ccp_key_const(img, n_checks=32):
+  """Run the application's CCP key routine on the bare core and solve for its constant. -> const."""
+  import sh2a
+  img = bytes(img)
+  if len(img) < CCP_KEY_LIT + 4:
+    raise SecretsError('image has no application area')
+  seed_at, key_at = struct.unpack_from('>II', img, CCP_SEED_LIT)
+  if not all(RAM <= a and a + 4 <= RAM + RAM_SIZE and not (STACK - 0x200 <= a < SENTINEL + 0x10) for a in (seed_at, key_at)):
+    raise SecretsError('no CCP key routine at %#x (its literals are not RAM addresses)' % CCP_KEY_ENTRY)
+  c = sh2a.CPU(flat=False, exceptions=False)
+  c.add_region(0, img, readonly=True)
+  c.add_region(RAM, b'', size=RAM_SIZE)
+  c.stops([SENTINEL])
+  rng = random.Random(0x6B1)
+  const = None
+  for _ in range(n_checks):
+    seed = bytes(rng.randrange(256) for _ in range(4))
+    for i, b in enumerate(seed):
+      c.write(seed_at + i, 1, b)
+    c.s.status, c.s.steps = 0, 0
+    c.s.pc, c.s.pr, c.s.r[15] = CCP_KEY_ENTRY, SENTINEL, STACK
+    c.run(5000)
+    if not (c.status_name == 'stop_pc' and c.s.pc == SENTINEL and c.s.r[15] == STACK):
+      raise SecretsError('CCP key routine at %#x did not return' % CCP_KEY_ENTRY)
+    key = bytes(c.read(key_at + i, 1) for i in range(4))
+    if const is None:
+      t = (~((key[0] << 8) | key[1])) & 0xFFFF
+      const = t - (((~seed[0]) & 0xFF) + ((~seed[1]) & 0xFF) + seed[2] + seed[3])
+      if not 0 <= const <= 0xFFFF:
+        raise SecretsError('CCP key routine output does not fit the expected formula')
+    if ccp_key_formula(seed, const) != key:
+      raise SecretsError('CCP key routine output does not fit the expected formula')
+  return const
+
+
+class CcpKey:
+  """CCP UNLOCK key of one application image (see find_ccp_key_const). Holds the constant in memory only."""
+
+  def __init__(self, img):
+    self._const = find_ccp_key_const(img)
+
+  def __call__(self, seed):
+    return ccp_key_formula(bytes(seed), self._const)
+
+  def __repr__(self):
+    return 'CcpKey(routine %#x)' % CCP_KEY_ENTRY
+
+
 # ------------------------------------------------------------------------------ the object the tools use
 class ImageSecrets:
   """Secret and cipher of one image, validated on construction. Holds them in memory only; repr shows no secret."""
