@@ -191,7 +191,7 @@ def _rmask(m):
 
 # ---------------- modes ----------------
 def do_id(buses, cro_try, stations):
-    print(f"[id] CCP CONNECT + version + device id — CROs {[hex(x) for x in cro_try]}, "
+    print(f"[id] CCP CONNECT + version + device id, CROs {[hex(x) for x in cro_try]}, "
           f"stations {[hex(x) for x in stations]}")
     for bus in buses:
         c = CCP(bus, cro_try, stations)
@@ -217,7 +217,7 @@ def do_id(buses, cro_try, stations):
                 print(f"  device id    = {got[:idn].hex(' ')}  '{_ascii(got[:idn])}'")
                 prot = ex["res_prot"]
                 if prot & 0x01:
-                    print("  NOTE: CAL (read) shows PROTECTED — but your UPLOADs worked, so reads are open in practice.")
+                    print("  NOTE: CAL (read) shows PROTECTED, but your UPLOADs worked, so reads are open in practice.")
                 else:
                     print("  CAL (read) NOT protected -> keyless dump OK.")
                 if prot & 0x40:
@@ -322,7 +322,7 @@ def main():
     if a.compare:
         return do_compare(*a.compare)
     print("=" * 70)
-    print(" Mazda EPS CCP dump — READ-ONLY. Car PARKED, ignition ON, openpilot STOPPED")
+    print(" Mazda EPS CCP dump, READ-ONLY. Car PARKED, ignition ON, openpilot STOPPED")
     print(" (sudo systemctl stop comma). Ctrl-C safe (restores SILENT).")
     print("=" * 70)
     try:
@@ -330,7 +330,7 @@ def main():
         region = "sram" if a.sram else "dflash" if a.dflash else "code"
         return do_dump(a.dump or a.sram or a.dflash, buses, cro_try, stations, region=region)
     except KeyboardInterrupt:
-        print("\n[abort] interrupted — bus left in SILENT mode.")
+        print("\n[abort] interrupted, bus left in SILENT mode.")
         return 130
     ap.print_help()
     return 1
