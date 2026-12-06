@@ -21,11 +21,12 @@ tests, so every test without inputs runs on that. Inputs are listed in `inputs.p
 |---|---|
 | `image_secrets.py`, `synth.py`, `inputs.py` | key and cipher from your image; stand-in images; input variables |
 | `fix_checksums.py` | verify / reseal the image's CRC-32s, word sum and validity words; transfer CRC-16 |
-| `driver/` | RAM flash driver for the KJ01 boot (`flashdrv.s`, built byte for byte by `build.py`), design notes |
+| `driver/` | RAM flash driver for the KJ01 boot (`flashdrv.s`, all variants built byte for byte by `build.py`), design notes |
 | `container/` | update containers between two of your images, UDS flasher, boot model (`container/README.md`) |
 | `ccp/` | CCP client for Mazda's flash kernel, kernel model, route analysis (`ccp/CCP_ROUTE.md`) |
 | `tools/ccp_eps_backup.py` | keyless read-only CCP backup of code and data flash |
 | `integration/uds/`, `integration/ccp/` | the same tools against the real code in the emulator, with `RESULTS.md` |
+| `FIRST_CONTACT.md` | the bench procedure for a first session on a real unit, step by step with stop conditions |
 
 Emulator side: `sh2a_emu/flash_model.py` (code flash program/erase), `sh2a_emu/mazda_flash_harness.py` (boot-mode
 harness with the external watchdog on PA5), `FLASH_EMU.md`.
@@ -55,10 +56,12 @@ after one.
 |---|---|
 | key and cipher derived from the image | proven on our CX-5 image: key equal to the boot's own routine for 2000 random seeds, tables bijective and inverse; same routines found in a 2018 Mazda3 boot |
 | code flash program/erase model | Table 30.25 timing, block map of the R5F72A07, lock bits, strict on anything unmodelled; `flash_selftest.py` PASS |
-| RAM flash driver (`driver/flashdrv.bin`) | rebuilt byte for byte by a test; 43/43 instruction-level checks; full flash on the real boot code in the emulator |
-| independent driver review | done: nothing critical or high; **its fixes are pending** and will follow as a separate commit |
-| UDS flash, real boot + real driver | proven in the emulator: stock to target and back, sha equal both ways, boot block untouched, Writ cleared |
-| interruption campaign (UDS) | 57 cuts and faults on the real boot: 52 re-flash to the target, 5 fall inside data-flash commands and are covered by 20 constructed states (0 bad). One double fault boots a broken app; `recover()` gets back in |
+| RAM flash driver (`driver/flashdrv.bin`) | v1.2, 0x800 bytes (the boot's limit, no room left); it and its guard, diagnostic and device-name variants rebuild byte for byte to `SHA256SUMS`; 109/109 instruction-level checks; full flash on the real boot code in the emulator |
+| driver and flasher reviews | done, fixes in (`driver/DESIGN.md` 12, `container/README.md` "Review fixes"): RAM vector table during P/E, FCU firmware error latched (0x3009), re-notification after every FRESET, bounded waits, guard-first resume, neighbour check after every erase, no program without an erase in the same session, P2* 4 s with keepalive, driver allow-list, per-unit erase-cycle count |
+| hardware manual, open points | the part is an R5F72A07, which R01UH0164EJ0100 does not list (only the 256 KB and 512 KB parts), so the erase-block map and P/E timings are assumed from the 512 KB part; tRESW2 (FRESET hold) is unspecified, the driver holds 200 us; 100 program/erase cycles per block are guaranteed, the flasher refuses past 90 |
+| residual double-fault exposure | marginal cells that read correctly after a cut erase and decay later; a CRC-16 collision (about 1 in 65536 per entry) on a damaged entry; a cut inside a data-flash command (covered by construction, not emulated); erased code flash reading FFFF and erase block = table entry are assumed until `FIRST_CONTACT.md` steps 7-8 check them |
+| UDS flash, real boot + real driver | proven in the emulator with v1.2 and the guard-first sequence: stock to target and back, sha equal both ways, boot block untouched, Writ cleared |
+| interruption campaign (UDS) | 57 cuts and faults on the real boot (v1.0): 52 re-flash to the target, 5 fall inside data-flash commands and are covered by 20 constructed states (0 bad). The one double fault that booted a broken app is closed by the guard-first resume (v1.2: cuts in the guard erase and in the first Writ-less window resume to target) |
 | start-up window (`recover()`) | real boot answers `02 10 02` from 1.0 to 21.5 ms after power-on and after every watchdog reset |
 | CCP backup and kernel flash | proven in the emulator end to end (sum-neutral and plain targets); interruption table model-only |
 | on a real unit | **nothing**: lock bits, real erase/program times, the external watchdog's timeout, the companion IC while in boot or kernel, panda transport |
@@ -78,6 +81,9 @@ cd mazda/flash/integration/uds
 python3 step1_flash.py --dir patch --driver real --lock-bits unlocked --out /tmp/p
 python3 step1_flash.py --dir restore --driver real --lock-bits unlocked \
     --src-img /tmp/p/code_flash.bin --src-df /tmp/p/data_flash.bin --out /tmp/r
+python3 review_checks.py diag; python3 review_checks.py guard  # review fixes on the real boot (also guardcut, ffcut DT)
+python3 review_m4.py                                          # crash-looping app: recover() and a full flash
+python3 ../../driver/sim_driver.py                            # driver v1.2 instruction-level scenarios
 ```
 
 Without `MAZDA_TARGET_IMAGE` the target is `synth.make_target()` of your image: the F188 revision letter set to Z
