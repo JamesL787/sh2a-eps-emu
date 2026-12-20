@@ -31,12 +31,6 @@ CARS = {
     "T5R":  ("thr", "T5RA0", "THR family"), "T7T": ("thr", "T7TM0", "THR family"), "T7W": ("thr", "T7WA0", "THR family"),
 }
 KEY_OFF = {"civic": 0x5800, "crv": 0x5800, "thr": 0x6800}
-# Cars whose app requests each SBI0 partner frame on a port pin: it waits for the frame line (PG1) high, arms SBI0 +
-# DMA, drives the request pin low and raises it again in the DMA-complete ISR. With a free-running placeholder master
-# the app can arm mid-frame and receive every frame shifted by 0-2 words (A220: partner status byte jumps -> fault bit
-# toggles -> event log churns the EEPROM mirror -> 10 verify retries -> EEPROM manager stops). Other cars measured
-# aligned without it (TRW, A030, C020, H020, TEG, A040, TXM). (port read register, bit)
-SPI_REQ_GATE = {"A220": (0xFF46400C, 2)}      # PG2
 
 
 def _rd(p): return open(os.path.expanduser(p), "rb").read()
@@ -85,15 +79,6 @@ def setup_thr(b):
     m.ports.dynamic[("G", 2)] = m.sbi[0].pg01
     f = periph._L.pm_sci_enable; f.argtypes = [ctypes.c_void_p]; f.restype = None; f(m._p)
     g = periph._L.sh2a_romw_ignore; g.argtypes = [ctypes.c_void_p, ctypes.c_int]; g.restype = None; g(b.cpu._p, 1)
-
-
-def setup_spi_gate(b, car):
-    """Make the SBI0 placeholder master request-driven (periph_core.c pm_master_wait) for cars in SPI_REQ_GATE.
-    Needs Boot(..., spi_master=True) on the C peripherals. Returns True if set."""
-    gate = SPI_REQ_GATE.get(car)
-    if not gate or b.m.sbi[0].master is None: return False
-    if not hasattr(b.m, "_p"): raise SystemExit("setup_spi_gate needs the C peripherals (periph.C_PERIPH = True)")
-    periph._L.pm_master_wait(b.m._p, 0, 1, gate[0], gate[1]); return True
 
 
 def romw_count(b):

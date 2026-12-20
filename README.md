@@ -49,13 +49,11 @@ A collection image whose loader areas are erased gets them from a donor image of
 | `sh2a_emu/rlog_extract.py` | turn openpilot rlogs into the replay-log pickle (needs an openpilot checkout, `OPENPILOT_DIR`) |
 | `tools/boot_probe.py`, `stress_run.py` | boot-only probe per car; chip-level stress run |
 | `tests/test_smoke.py` | smoke test, **no firmware needed** |
-| `tests/test_spi_gate.py` | request-driven SPI partner for A220 (`family.setup_spi_gate`), **no firmware needed** |
 
 ## Quick start
 ```bash
 python3 -m pip install -r requirements.txt
 python3 tests/test_smoke.py                   # no firmware required
-python3 tests/test_spi_gate.py                # no firmware required
 ```
 With your own files:
 ```bash
@@ -213,8 +211,6 @@ watchdog on PA5 in the flash harness.
 Stand-ins (see `periph.PLACEHOLDERS`, `replay.py` `--standin-*`/`--supply-model`): external SPI "partner" ASIC, analog
 front end (constants), supply sequence, motor/inverter (first-order current model), resolver and torque sensor
 (driven from logged CAN fields), EEPROM contents (your dump).
-The placeholder SPI partner free-runs one 28-word frame per millisecond. Apps that request each frame on a pin (CR-V
-A220: PG2) need `family.setup_spi_gate(boot, car)`, or they can join a frame halfway and read shifted data.
 
 ## Limits
 - Cycle counts are manual best case (no flash wait states / pipeline stalls): timing margins are optimistic.

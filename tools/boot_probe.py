@@ -27,7 +27,6 @@ def make(car, key=None, spi_qa=True):
                 d_[7] = (hi << 4) | (0x0F if ms["qa_n"] % 4 == 0 else 0)
             d_ = ms["data"]; d_[27] = (d_[27] + (0xFF - (sum(d_) & 0xFF))) & 0xFF
         m.sbi[0].master["on_frame"] = on_frame
-    FA.setup_spi_gate(b, car)                                                                           # A220: PG2 request
     return b, img, src, eep
 
 
