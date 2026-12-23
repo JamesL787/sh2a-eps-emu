@@ -408,6 +408,7 @@ def setup_mazda(a, stops):
         if battery is None and not a.no_power:
             print("no logged supply voltage (re-extract with rlog_extract.py): the power stage uses the AD1DR16 constant", flush=True)
         mazda_companion.install(b, scratch, sensors=sens, adc=adc, power=not a.no_power, motor=not a.no_motor, battery=battery)
+        if sens is not None: periph.mazda_sensors_to_c(b.m, sens)
     can = b.m.can[0]
     tx = []
     can.on_tx = lambda t, j, mb: tx.append((t, j, bytes(mb)))

@@ -2091,6 +2091,8 @@ for _fn, _args, _res in [
         ("pm_master_data", [_vp, _int, _P(_u32), _int, _int], None), ("pm_master_wait", [_vp, _int, _int, _u32, _int], None), ("pm_port_latch", [_vp, _u32, _int], _u32), ("pm_motor_enaddr", [_vp, _u32], None), ("pm_tjb_adcsync", [_vp, _int], None), ("pm_master_get", [_vp, _int, _P(_i64)], _int),
         ("pm_sens_setup", [_vp, _P(_dbl), _P(_dbl), _int, _P(_dbl), _P(_dbl), _int], None),
         ("pm_sens_params", [_vp, _dbl, _dbl, _dbl, _dbl, _int, _dbl, _dbl, _dbl, _dbl, _int, _int], None),
+        ("pm_mazda_sensors", [_vp, _P(_dbl), _P(_dbl), _int, _P(_dbl), _P(_dbl), _int] + [_dbl] * 7 + [_int], None),
+        ("pm_mazda_ad", [_vp, _int, _int, _i64], _i64),
         ("pm_sens_nres", [_vp], _u64), ("pm_sens_set_nres", [_vp, _u64], None),
         ("pm_err", [_vp, _C.c_char_p, _int, _P(_u32)], _int), ("pm_clear_err", [_vp], None), ("pm_strict", [_vp, _C.c_char_p], None),
         ("pm_sync", [_vp], None), ("pm_advance_all_ext", [_vp], None), ("pm_resched", [_vp], None), ("pm_next", [_vp], _i64),
@@ -2496,3 +2498,15 @@ class CMachine(Machine):
         cr = _L.pm_stat(self._p, 8, 0)
         if cr != self._c_reads_seen: self._c_reads_seen = cr; self._poll = (None, None, None, 0, 0)
         return Machine.__call__(self, a, n, w, v)
+
+
+def mazda_sensors_to_c(m, sens):
+    """Serve MazdaSensors' torque and resolver channels from periph_core.c, not from a callback per conversion.
+    Same values. The power stage (AD1 channel 16) stays in Python."""
+    def arr(series, k): return (_dbl * len(series.ts))(*(series.ts, series.vs)[k]) if series else None
+    t, a, tm = sens.torque, sens.angle, sens.tmap
+    _L.pm_mazda_sensors(m._p, arr(t, 0), arr(t, 1), len(t.ts) if t else 0, arr(a, 0), arr(a, 1), len(a.ts) if a else 0,
+                        tm.start, tm.V0, tm.K, sens.clock_hz, sens.ke, sens.angle_start or 0.0,
+                        sens.TORQUE_ADC_PER_COUNT, sens.RESOLVER_AMPLITUDE)
+    for unit, series in enumerate((t, a)):
+        if series: _L.pm_adc_vmode(m._p, unit, 3)
