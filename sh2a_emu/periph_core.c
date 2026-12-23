@@ -112,6 +112,9 @@ typedef struct pm_s {
                                        (default, unchanged); 1 = host says bridge off; 2 = host says on, gated by PD0-5 on MTU */
     int sup_on; double sup_v; i64 sup_t; double sup_ramp, sup_vmain, sup_pre, sup_tau[3];
     sci_t sci[4]; u32 sci_mask;  /* one bit per modeled SCI channel */
+    /* Mazda CX-5 replay inputs (adc vmode 3), see mz_ad */
+    double *mz_tt, *mz_tv, *mz_at, *mz_av; int mz_tn, mz_an;
+    double mz_start, mz_V0, mz_K, mz_clock, mz_ke, mz_angle_start, mz_tq_k; int mz_res_amp;
 } pm_t;
 
 static void strict(pm_t *p, const char *fmt, ...) {
@@ -748,6 +751,23 @@ static int sens_ad(pm_t *p, int unit, int ch, i64 now, i64 *out) {
     if (ch == 5 && p->use_torque) { i64 T = sens_T(p, now); *out = 0x8000 - 16 * fdiv(T, 2); return 1; }
     return 0;
 }
+/* sensors.MazdaSensors.ad0/ad1, same arithmetic in the same order (rint = Python's round) */
+static double mz_log(pm_t *p, i64 now) {
+    double t = p->mz_start + ((double)now / p->mz_clock - p->mz_V0) / p->mz_K;
+    return t > p->mz_start ? t : p->mz_start;
+}
+static int mz_ad(pm_t *p, int unit, int ch, i64 now, i64 *out) {
+    if (unit == 0) {
+        if (!p->mz_tn || (ch != 3 && ch != 5)) return 0;
+        i64 d = 16 * (i64)rint(series_at(p->mz_tt, p->mz_tv, p->mz_tn, mz_log(p, now)) * p->mz_tq_k / 16);
+        *out = imax(0, imin(0xFFF0, 0x8000 + (ch == 5 ? d : -d))); return 1;
+    }
+    if (!p->mz_an || (ch != 4 && ch != 5)) return 0;
+    double angle = series_at(p->mz_at, p->mz_av, p->mz_an, mz_log(p, now)) - p->mz_angle_start;
+    double theta = (180.0 + p->mz_ke * angle) * (M_PI / 180.0);
+    int exc = (mtu_tioc0a(p) ? 1 : -1) * p->mz_res_amp;
+    *out = (i64)rint(32768.0 + (double)exc * (ch == 4 ? sin(theta) : cos(theta))); return 1;
+}
 
 /* ================================================================= CURRENT: motor electrical model + supply (periph.py Motor/Supply) */
 #define MOT_F 80000000.0
@@ -950,6 +970,10 @@ static u32 adc_value(pm_t *p, adc_t *d, int ch, int n) {
     i64 tv = (p->adcsync && p->tioc_eval_t >= 0) ? p->tioc_eval_t : now_(p);   /* TJB ADC sync (b): conversion time */
     if (d->vmode == 1) { i64 v; if (sens_ad(p, d->unit, ch, tv, &v)) return (u32)(v & 0xFFF0); }
     else if (d->vmode == 2 && p->pycb) { i64 v = p->pycb(PYCB_ADC, d->unit, ch, tv); if (v != -1) return (u32)(v & 0xFFF0); }
+    else if (d->vmode == 3) {                                 /* Mazda: AD1 channel 16 is the power stage, still in Python */
+        i64 v; if (mz_ad(p, d->unit, ch, tv, &v)) return (u32)(v & 0xFFF0);
+        if (d->unit == 1 && ch == 16 && p->pycb && (v = p->pycb(PYCB_ADC, d->unit, ch, tv)) != -1) return (u32)(v & 0xFFF0);
+    }
     if (d->unit == 0 && ch < 3 && p->mot_on) return motor_sample(p, d, ch, n, d->active_until, (int)(store_get(p, d->base + 0x90, 0) & 0x1F)) & 0xFFF0;
     if (d->unit == 1 && p->sup_on) { u32 v; if (supply_sample(p, ch, d->active_until, &v)) return v & 0xFFF0; }
     if (d->live[ch] >= 0) return (u32)d->live[ch];
@@ -1543,7 +1567,8 @@ void *pm_new(cpu_t *c) {
 void pm_free(cpu_t *c) {
     pm_t *p = (pm_t *)c->pm; if (!p) return;
     for (int i = 0; i < 6; i++) { free(p->can[i].rx); free(p->can[i].rlog); free(p->can[i].tx); }
-    free(p->ang_t); free(p->ang_v); free(p->tq_t); free(p->tq_v); free(p); c->pm = NULL;
+    free(p->ang_t); free(p->ang_v); free(p->tq_t); free(p->tq_v);
+    free(p->mz_tt); free(p->mz_tv); free(p->mz_at); free(p->mz_av); free(p); c->pm = NULL;
 }
 static pm_t *P_(cpu_t *c) { return (pm_t *)c->pm; }
 int pm_reg_add(cpu_t *c, u32 addr, int width, u32 reset, int owner) {
@@ -1630,6 +1655,16 @@ void pm_supply_params(cpu_t *c, int on, double ramp, double vmain, double pre, d
     pm_t *p = P_(c); p->sup_on = on; p->sup_ramp = ramp; p->sup_vmain = vmain; p->sup_pre = pre; p->sup_tau[0] = t0; p->sup_tau[1] = t1; p->sup_tau[2] = t2;
 }
 double pm_supply_v(cpu_t *c) { return P_(c)->sup_v; }
+static double *dup_dbl(double *old, const double *src, int n) { free(old); if (!n) return NULL; old = malloc(8 * n); memcpy(old, src, 8 * n); return old; }
+void pm_mazda_sensors(cpu_t *c, const double *tt, const double *tv, int tn, const double *at, const double *av, int an,
+                      double start, double V0, double K, double clock, double ke, double angle_start, double tq_k, int res_amp) {
+    pm_t *p = P_(c);
+    p->mz_tt = dup_dbl(p->mz_tt, tt, tn); p->mz_tv = dup_dbl(p->mz_tv, tv, tn); p->mz_tn = tn;
+    p->mz_at = dup_dbl(p->mz_at, at, an); p->mz_av = dup_dbl(p->mz_av, av, an); p->mz_an = an;
+    p->mz_start = start; p->mz_V0 = V0; p->mz_K = K; p->mz_clock = clock; p->mz_ke = ke; p->mz_angle_start = angle_start;
+    p->mz_tq_k = tq_k; p->mz_res_amp = res_amp;
+}
+i64 pm_mazda_ad(cpu_t *c, int unit, int ch, i64 now) { i64 v; return mz_ad(P_(c), unit, ch, now, &v) ? v : -1; }   /* tests */
 u64 pm_sens_nres(cpu_t *c) { return P_(c)->n_res; }
 void pm_sens_set_nres(cpu_t *c, u64 n) { P_(c)->n_res = n; }
 int pm_err(cpu_t *c, char *buf, int cap, u32 *acc) {

@@ -1,6 +1,6 @@
 """Smoke test: needs NO firmware. Builds the C core, runs hand-written SH-2A code, loads the register DB and checks
 the per-car layout helpers fail cleanly without user files.   python3 tests/test_smoke.py"""
-import os, struct, sys
+import os, random, struct, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -228,6 +228,20 @@ def test_mazda_sensor_signals_and_sbi0_checksum():
         assert machine.adcs[1].value_fn(5, now) == 0x8000
     with patch.object(machine.mtu, "tioc0a", return_value=0):
         assert machine.adcs[1].value_fn(4, now) == 0x10000 - sample
+
+
+def test_mazda_sensors_in_c_match_python():
+    rng = random.Random(1)
+    series = lambda spread: sensors.Series([0.01 * k for k in range(300)], [rng.uniform(-spread, spread) for _ in range(300)])
+    machine = periph.CMachine(sh2a.CPU())
+    model = sensors.MazdaSensors(machine, replay.TimeMap(0.2, 1.0, 1.0001), replay.F, series(400), series(300))
+    periph.mazda_sensors_to_c(machine, model)
+    for _ in range(5000):
+        now = rng.randrange(5 * replay.F)                          # before, inside and past the log
+        for unit, fn in enumerate((model.ad0, model.ad1)):
+            for channel in range(18):
+                want = fn(channel, now)
+                assert periph._L.pm_mazda_ad(machine._p, unit, channel, now) == (-1 if want is None else want), (unit, channel, now)
 
 
 def test_mtu2_synchronous_clear_and_adc_trigger():
