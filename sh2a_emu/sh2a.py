@@ -49,6 +49,8 @@ for fn, args, res in [("sh2a_free", [C.c_void_p], None),
                       ("sh2a_set_wwatch", [C.c_void_p, C.c_uint32, C.c_uint32, C.c_uint32], None),
                       ("sh2a_wwatch_n", [C.c_void_p], C.c_int), ("sh2a_wwatch_ptr", [C.c_void_p], C.POINTER(C.c_uint32)),
                       ("sh2a_wwatch_clear", [C.c_void_p], None),
+                      ("sh2a_stuck", [C.c_void_p, C.c_uint32, C.c_uint32, C.c_uint32], C.c_int),
+                      ("sh2a_stuck_clear", [C.c_void_p], None), ("sh2a_stuck_n", [C.c_void_p], C.c_uint64),
                       ("sh2a_fast_clock", [C.c_void_p, C.c_uint64, C.c_uint64, C.c_uint64], None),
                       ("sh2a_fast_add", [C.c_void_p, C.c_uint32, C.c_uint32, C.c_uint32] + [C.c_uint64] * 6, C.c_int),
                       ("sh2a_fast_hits", [C.c_void_p], C.c_uint64),
@@ -136,6 +138,12 @@ class CPU:
         n = _l.sh2a_wwatch_n(self._p); p = _l.sh2a_wwatch_ptr(self._p)
         return [(p[4 * i], p[4 * i + 1], p[4 * i + 2], p[4 * i + 3]) for i in range(n)]
     def wwatch_clear(self): _l.sh2a_wwatch_clear(self._p)
+    def stuck(self, a, mask, val):
+        """Dead RAM bits: the bits in mask of the 16-bit word at a keep val, whatever is written. Up to 8 words."""
+        if _l.sh2a_stuck(self._p, a, mask, val): raise ValueError("stuck: needs an even RAM address, 8 words at most")
+    def stuck_clear(self): _l.sh2a_stuck_clear(self._p)
+    @property
+    def stuck_hits(self): return _l.sh2a_stuck_n(self._p)       # writes a stuck bit changed
     @property
     def status_name(self): return STATUS.get(self.s.status, str(self.s.status))
     @property

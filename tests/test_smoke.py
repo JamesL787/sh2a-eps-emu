@@ -27,6 +27,25 @@ def test_ram_roundtrip():
     assert c.read(0xFFF80010, 4) == 0xDEADBEEF and c.read(0xFFF80010, 1) == 0xDE      # big-endian
 
 
+def test_stuck_ram_bits():
+    c = sh2a.CPU(flat=False, exceptions=False)
+    c.add_region(0, bytes.fromhex("2101") + b"\0" * 62, readonly=True)                # mov.w r0,@r1
+    c.add_region(0xFFF80000, b"", size=0x1000)
+    c.stuck(0xFFF80010, 0x8001, 0x0001)                                              # bit 15 stuck at 0, bit 0 at 1
+    assert c.read(0xFFF80010, 2) == 0x0001
+    c.s.pc = 0; c.s.r[0] = 0xFFFE; c.s.r[1] = 0xFFF80010; c.step()                   # a write by the CPU
+    assert c.read(0xFFF80010, 2) == 0x7FFF
+    c.write(0xFFF80011, 1, 0); assert c.read(0xFFF80010, 2) == 0x7F01                # byte, long, and one that is unaffected
+    c.write(0xFFF80010, 4, 0x8000AAAA); assert c.read(0xFFF80010, 4) == 0x0001AAAA
+    c.write(0xFFF80012, 2, 0xFFFF); assert c.read(0xFFF80012, 2) == 0xFFFF
+    assert c.stuck_hits == 4
+    c.stuck_clear(); c.write(0xFFF80010, 2, 0x8000); assert c.read(0xFFF80010, 2) == 0x8000
+    for bad in (0xFFF80011, 0x0, 0x12340000):                                        # odd, ROM, nothing there
+        try: c.stuck(bad, 1, 1)
+        except ValueError: pass
+        else: raise AssertionError(hex(bad))
+
+
 def test_mazda_cx5_boot_with_sram():
     # Synthetic reset vectors and a program that loads the first word of SRAM into R0.
     rom = bytearray(b"\xff" * 0x60000)
