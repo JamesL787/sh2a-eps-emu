@@ -61,6 +61,8 @@ typedef struct {
     periph_cb_t cb; void *cb_user;
     /* flat sparse memory for V0 (4 KiB pages) */
     uint8_t **pages; /* 1M entries */
+    /* stuck RAM bits: after every write the bits in mask read back as val */
+    struct { u32 a; uint8_t *p; uint16_t mask, val; } stuck[8]; int nstuck; u64 stuck_n;
     /* breakpoints / stop */
     u32 stop_pc[64]; int nstop;
     /* write log for differential tests */
@@ -202,7 +204,14 @@ static inline __attribute__((always_inline)) u32 rd(cpu_t *c, u32 a, int n) {
     }
     return rd_slow(c, a, n);
 }
-static inline __attribute__((always_inline)) void wr(cpu_t *c, u32 a, int n, u32 v) {
+static void stuck_apply(cpu_t *c, u32 a, int n) {
+    for (int i = 0; i < c->nstuck; i++) {
+        if (a >= c->stuck[i].a + 2 || a + n <= c->stuck[i].a) continue;
+        uint8_t *p = c->stuck[i].p; u32 x = ((u32)p[0] << 8) | p[1], y = (x & ~(u32)c->stuck[i].mask) | c->stuck[i].val;
+        if (x != y) { p[0] = y >> 8; p[1] = y; c->stuck_n++; }
+    }
+}
+static inline __attribute__((always_inline)) void wr_mem(cpu_t *c, u32 a, int n, u32 v) {
     if (__builtin_expect(c->tr_on, 0)) tr_note(c, a, n, 1);
     if (!(a & (u32)(n - 1)) && !c->wlog && !c->ww_cap && !c->pgro[a >> 16]) {
         uint8_t *pg = c->pgmem[a >> 16];
@@ -211,6 +220,10 @@ static inline __attribute__((always_inline)) void wr(cpu_t *c, u32 a, int n, u32
                   return; }
     }
     wr_slow(c, a, n, v);
+}
+static inline __attribute__((always_inline)) void wr(cpu_t *c, u32 a, int n, u32 v) {
+    wr_mem(c, a, n, v);
+    if (__builtin_expect(c->nstuck, 0)) stuck_apply(c, a, n);
 }
 
 static inline u32 sx8(u32 v) { return (u32)(s32)(int8_t)v; }
@@ -833,6 +846,16 @@ void sh2a_set_wwatch(cpu_t *c, u32 lo, u32 hi, u32 cap) { free(c->ww_log); c->ww
 int sh2a_wwatch_n(cpu_t *c) { return c->ww_n / 4; }
 u32 *sh2a_wwatch_ptr(cpu_t *c) { return c->ww_log; }
 void sh2a_wwatch_clear(cpu_t *c) { c->ww_n = 0; }
+/* 16-bit cell at a (RAM only): bits in mask stay at val. Up to 8 cells. -1 = refused */
+int sh2a_stuck(cpu_t *c, u32 a, u32 mask, u32 val) {
+    int r = (a & 1) ? -1 : find_region(c, a, 2);
+    if (r < 0 || c->reg[r].readonly || c->nstuck == 8) return -1;
+    int i = c->nstuck++;
+    c->stuck[i].a = a; c->stuck[i].p = c->reg[r].mem + (a - c->reg[r].base); c->stuck[i].mask = mask; c->stuck[i].val = val & mask;
+    stuck_apply(c, a, 2); return 0;
+}
+void sh2a_stuck_clear(cpu_t *c) { c->nstuck = 0; c->stuck_n = 0; }
+u64 sh2a_stuck_n(cpu_t *c) { return c->stuck_n; }
 u32 *sh2a_rwatch_ptr(cpu_t *c) { return c->rw_log; }
 u32 sh2a_bank_word(cpu_t *c, int bank, int idx) { return (bank >= 0 && bank < 15 && idx >= 0 && idx < 20) ? c->bank[bank][idx] : 0; }
 u32 sh2a_step(cpu_t *c) { c->status = 0; c->msg[0] = 0; step(c); return c->status; }
